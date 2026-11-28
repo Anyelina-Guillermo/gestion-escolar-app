@@ -211,19 +211,30 @@
     { grade: "4.º", level: "Primaria", tanda: "Vespertina" },
     { grade: "5.º", level: "Primaria", tanda: "Matutina" },
   ];
-  const GROUP_COUNTS = [10, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 9, 9];
+  // Cantidades dictadas por la dueña (2026-11-28): Inicial 20, 1.º 20,
+  // 2.º 18 (9 niños y 9 niñas exactos) y 69 entre 3.º M/V, 4.º V y 5.º M.
+  const GROUP_SEX = [[2, 2], [1, 2], [2, 2], [2, 1], [1, 2], [2, 1], [5, 5], [5, 5], [9, 9], [8, 9], [9, 8], [9, 9], [8, 9]];
+  const GROUP_COUNTS = GROUP_SEX.map(([b, g]) => b + g);
   const GIRL_NAMES = ["María Fernanda", "Valentina", "Sofía", "Isabella", "Camila", "Lucía", "Martina", "Emma", "Mía", "Amelia", "Ashley", "Brianna", "Yamileth", "Esmeralda", "Perla", "Ámbar", "Noelia", "Dariana", "Yuleidy", "Franyelis", "Rosmery", "Anabel", "Génesis", "Kiara", "Luna", "Alondra", "Melany", "Scarlett", "Aitana", "Zoe"];
   const BOY_NAMES = ["Santiago", "Mateo", "Sebastián", "Alejandro", "Diego", "Gabriel", "Adrián", "Lucas", "Thiago", "Enmanuel", "Yadiel", "Jostin", "Brayan", "Wilmer", "Starlin", "Dauris", "Elian", "Josué", "Ángel", "Dylan", "Iker", "Liam", "Noah", "Ethan", "Gael", "Dante", "Bruno", "Alan", "Cristopher", "Yandel"];
   const SURNAMES = ["Rodríguez", "Pérez", "García", "Fernández", "González", "Martínez", "Sánchez", "Ramírez", "Torres", "Vásquez", "Castillo", "Reyes", "Jiménez", "Morales", "Herrera", "Medina", "Guerrero", "Ortiz", "Núñez", "Méndez", "Chávez", "Guillén", "Santos", "Beltré", "De la Cruz", "Rosario", "Encarnación", "Paulino", "Cabrera", "Mejía", "Aquino", "Batista", "Polanco", "Ventura", "Feliz", "Cuevas", "Matos", "Peralta", "Sosa", "Valdez", "Ramos", "Peña", "Brito", "Lora", "Marte", "Arias", "Suero"];
+  // Asignaciones REALES dictadas por la dueña (2026-11-28): cada
+  // asignatura, grado y tanda como valores individuales separados; los
+  // grupos se listan uno a uno. Paola en 2.º es PROVISIONAL (sin nombrar).
+  const INICIAL_SUBJECTS = ["Lengua Española", "Matemática", "Educación Artística", "Ciencias Sociales", "Ciencias Naturales"];
+  const BASICAS_ARTISTICA = ["Lengua Española", "Matemática", "Ciencias Sociales", "Ciencias Naturales", "Educación Artística"];
+  const ALL_GRADES = ["Pre-Kínder", "Kínder", "Pre-Primero", "1.º", "2.º", "3.º", "4.º", "5.º"];
+  const ALL_GROUPS = ["Pre-Kínder|Matutina", "Pre-Kínder|Vespertina", "Kínder|Matutina", "Kínder|Vespertina", "Pre-Primero|Matutina", "Pre-Primero|Vespertina", "1.º|Matutina", "1.º|Vespertina", "2.º|Matutina", "3.º|Matutina", "3.º|Vespertina", "4.º|Vespertina", "5.º|Matutina"];
   const TEACHER_SEED = [
-    { name: "Profe Paola", kind: "aula", grades: ["Pre-Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Kínder|Matutina", "Pre-Kínder|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
-    { name: "Profe Yocaira", kind: "aula", grades: ["Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Kínder|Matutina", "Kínder|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
-    { name: "Profe Albania", kind: "aula", grades: ["Pre-Primero"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Primero|Matutina", "Pre-Primero|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
-    { name: "Profe Marideli", kind: "aula", grades: ["1.º"], tandas: ["Matutina", "Vespertina"], groups: ["1.º|Matutina", "1.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
-    { name: "Profe Sor Iris", kind: "aula", grades: ["2.º", "3.º"], tandas: ["Matutina", "Vespertina"], groups: ["2.º|Matutina", "3.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
-    { name: "Profe Dariana", kind: "aula", grades: ["3.º", "4.º"], tandas: ["Matutina", "Vespertina"], groups: ["3.º|Matutina", "4.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
-    { name: "Profe Jennifer", kind: "aula", grades: ["5.º"], tandas: ["Matutina"], groups: ["5.º|Matutina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
-    { name: "Profe Rosa Julia", kind: "especial", grades: ["Pre-Kínder", "Kínder", "Pre-Primero", "1.º", "2.º", "3.º", "4.º", "5.º"], tandas: ["Matutina", "Vespertina"], groups: [], subjects: ["Educación Física", "Educación Artística"] },
+    { name: "Profe Dariana", kind: "aula", grades: ["Pre-Kínder", "Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Kínder|Matutina", "Pre-Kínder|Vespertina", "Kínder|Matutina", "Kínder|Vespertina"], subjects: INICIAL_SUBJECTS },
+    { name: "Profe Jennifer", kind: "aula", grades: ["Pre-Kínder", "Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Kínder|Matutina", "Pre-Kínder|Vespertina", "Kínder|Matutina", "Kínder|Vespertina"], subjects: INICIAL_SUBJECTS },
+    { name: "Profe Rosa Julia", kind: "aula", grades: ["Pre-Primero"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Primero|Matutina", "Pre-Primero|Vespertina"], subjects: INICIAL_SUBJECTS },
+    { name: "Profe Laudis", kind: "aula", grades: ["1.º"], tandas: ["Matutina", "Vespertina"], groups: ["1.º|Matutina", "1.º|Vespertina"], subjects: BASICAS_ARTISTICA },
+    { name: "Profe Paola", kind: "aula", grades: ["2.º"], tandas: ["Matutina"], groups: ["2.º|Matutina"], subjects: BASICAS_ARTISTICA },
+    { name: "Profe Marideli", kind: "aula", grades: ["3.º"], tandas: ["Matutina", "Vespertina"], groups: ["3.º|Matutina", "3.º|Vespertina"], subjects: BASICAS_ARTISTICA },
+    { name: "Profe Albania", kind: "aula", grades: ["4.º", "5.º"], tandas: ["Matutina", "Vespertina"], groups: ["4.º|Vespertina", "5.º|Matutina"], subjects: [...BASICAS_ARTISTICA, "Educación Sexual"] },
+    { name: "Profe Sor Iris", kind: "especial", grades: ALL_GRADES, tandas: ["Matutina", "Vespertina"], groups: ALL_GROUPS, subjects: ["Formación Humana"] },
+    { name: "Profe Yocaira", kind: "especial", grades: ALL_GRADES, tandas: ["Matutina", "Vespertina"], groups: ALL_GROUPS, subjects: ["Educación Física", "Inglés"] },
   ];
   function distribution(grade) {
     if (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(grade)) {
@@ -243,7 +254,7 @@
   function teacherForGroup(grade, tanda) {
     const key = `${grade}|${tanda}`;
     for (const t of TEACHER_SEED) if (t.kind === "aula" && t.groups.includes(key)) return t.name;
-    return "Profe Paola";
+    return "Profe Dariana";
   }
   function ensureSeed() {
     const settingsMap = getSettingsMap();
@@ -255,12 +266,85 @@
     setIfAbsent("materials_list", JSON.stringify(["Cartulinas", "Folders", "Ega o silicón", "Sacapuntas", "Borradores", "Lápices", "Resmas de hojas de maquinilla", "Hojas de colores", "Cintas", "Pegantes", "Cinta doble cara"]));
     setIfAbsent("cobros_start", "2026-10");
     setIfAbsent("example_mode", "1");
+    // Asignaciones REALES (2026-11-28): reemplazo único y persistente en
+    // bases ya existentes (bandera teachers_real_v1: corre una sola vez).
+    if (!("teachers_real_v1" in settingsMap)) {
+      if (DB.tables.teachers.length > 0) {
+        const userByName = new Map();
+        for (const t of DB.tables.teachers) {
+          if (t.userId != null) userByName.set(normPersonName(t.name), t.userId);
+        }
+        DB.tables.teachers = [];
+        for (const t of TEACHER_SEED) {
+          insertRow("teachers", {
+            name: t.name, kind: t.kind, subjects: JSON.stringify(t.subjects), grades: JSON.stringify(t.grades),
+            tandas: JSON.stringify(t.tandas), sections: JSON.stringify(["A"]), groupsList: JSON.stringify(t.groups),
+            room: null, userId: userByName.get(normPersonName(t.name)) ?? null, isExample: 0,
+          });
+        }
+        const activos = DB.tables.students.filter((s) => s.status === "activo").sort((a, b) => a.id - b.id);
+        if (activos.length > 0) {
+          const boys = activos.filter((s) => s.sex === "M");
+          const girls = activos.filter((s) => s.sex === "F");
+          let bi = 0, gi = 0;
+          GROUPS.forEach((g, idx) => {
+            const target = GROUP_COUNTS[idx] ?? 0;
+            let takeB = 0, takeG = 0;
+            if (g.grade === "2.º") {
+              takeB = Math.min(9, boys.length - bi);
+              takeG = Math.min(9, girls.length - gi);
+              if (takeB + takeG < target) takeB = Math.min(target - takeG, boys.length - bi);
+              if (takeB + takeG < target) takeG = Math.min(target - takeB, girls.length - gi);
+            } else {
+              const reserveB = idx < 8 ? 9 : 0;
+              const reserveG = idx < 8 ? 9 : 0;
+              const availB = Math.max(0, boys.length - bi - reserveB);
+              const availG = Math.max(0, girls.length - gi - reserveG);
+              takeB = availB + availG > 0 ? Math.round((target * availB) / (availB + availG)) : 0;
+              takeB = Math.min(takeB, availB);
+              takeG = target - takeB;
+              if (takeG > availG) { takeG = availG; takeB = target - takeG; }
+            }
+            const chosen = [...boys.slice(bi, bi + takeB), ...girls.slice(gi, gi + takeG)];
+            bi += takeB; gi += takeG;
+            for (const s of chosen) {
+              if (s.grade !== g.grade || s.tanda !== g.tanda || s.level !== g.level) {
+                s.grade = g.grade; s.tanda = g.tanda; s.level = g.level; s.updatedAt = nowMs();
+                markDirty("students", s.id);
+              }
+            }
+          });
+          const lastG = GROUPS[GROUPS.length - 1];
+          for (const s of [...boys.slice(bi), ...girls.slice(gi)]) {
+            if (s.grade !== lastG.grade || s.tanda !== lastG.tanda) {
+              s.grade = lastG.grade; s.tanda = lastG.tanda; s.level = lastG.level; s.updatedAt = nowMs();
+              markDirty("students", s.id);
+            }
+          }
+          DB.tables.teacherEnrollments = [];
+          const counts = new Map();
+          for (const s of DB.tables.students.filter((x) => x.status === "activo")) {
+            const t = teacherForGroup(s.grade, s.tanda);
+            const key = `${t}|${s.tanda}`;
+            const cur = counts.get(key) ?? { boys: 0, girls: 0 };
+            if (s.sex === "M") cur.boys += 1; else cur.girls += 1;
+            counts.set(key, cur);
+          }
+          for (const [key, v] of counts) {
+            const [teacherName, tanda] = key.split("|");
+            insertRow("teacherEnrollments", { teacherName, tanda, boys: v.boys, girls: v.girls });
+          }
+        }
+        scheduleSave();
+      }
+      setSetting("teachers_real_v1", "1");
+    }
     if (DB.tables.teachers.length === 0) {
       for (const t of TEACHER_SEED) {
         insertRow("teachers", {
           name: t.name, kind: t.kind, subjects: JSON.stringify(t.subjects), grades: JSON.stringify(t.grades),
           tandas: JSON.stringify(t.tandas), sections: JSON.stringify(["A"]), groupsList: JSON.stringify(t.groups),
-          room: null, userId: null, isExample: 1, updatedAt: 1,
+          room: null, userId: null, isExample: 0, updatedAt: 1,
         });
       }
     }
@@ -268,14 +352,16 @@
     const rand = mulberry32(20261128);
     const pick = (arr) => arr[Math.floor(rand() * arr.length)];
     const newStudents = [];
-    let boysLeft = 61, girlsLeft = 66, nameIdx = 0;
+    let nameIdx = 0;
     GROUPS.forEach((g, gi) => {
-      const count = GROUP_COUNTS[gi] ?? 9;
-      for (let i = 0; i < count; i++) {
-        const totalLeft = boysLeft + girlsLeft;
-        const wantBoy = totalLeft > 0 && rand() < boysLeft / totalLeft;
-        const sex = wantBoy && boysLeft > 0 ? "M" : "F";
-        if (sex === "M") boysLeft -= 1; else girlsLeft -= 1;
+      const [nb, ng] = GROUP_SEX[gi] ?? [5, 5];
+      const sexes = [...Array.from({ length: nb }, () => "M"), ...Array.from({ length: ng }, () => "F")];
+      for (let i = sexes.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = sexes[i]; sexes[i] = sexes[j]; sexes[j] = tmp;
+      }
+      for (let i = 0; i < sexes.length; i++) {
+        const sex = sexes[i];
         const first = sex === "M" ? pick(BOY_NAMES) : pick(GIRL_NAMES);
         const s1 = SURNAMES[(nameIdx * 7 + gi * 3 + i) % SURNAMES.length];
         const s2 = SURNAMES[(nameIdx * 11 + 5) % SURNAMES.length];
@@ -330,7 +416,8 @@
       const t = titles[i % titles.length];
       insertRow("achievements", { studentId: s.id, title: t[0], description: t[1], date: `2026-11-${String(10 + (i % 15)).padStart(2, "0")}`, createdBy: teacherForGroup(s.grade, s.tanda), createdAt: nowMs(), updatedAt: 1 });
     });
-    const rosaBusy = new Set();
+    const yocairaBusy = new Set();
+    const irisBusy = new Set();
     for (const g of GROUPS) {
       const aula = teacherForGroup(g.grade, g.tanda);
       const slots = slotsFor(g.tanda, g.level);
@@ -349,9 +436,12 @@
           const subj = spread[k] ?? "Lengua Española";
           k += 1;
           let teacher = aula;
-          if (subj === "Educación Física" || subj === "Educación Artística") {
+          if (subj === "Educación Física" || subj === "Inglés") {
             const key = `${day}-${start}`;
-            if (!rosaBusy.has(key)) { teacher = "Profe Rosa Julia"; rosaBusy.add(key); }
+            if (!yocairaBusy.has(key)) { teacher = "Profe Yocaira"; yocairaBusy.add(key); }
+          } else if (subj === "Formación Humana") {
+            const key = `${day}-${start}`;
+            if (!irisBusy.has(key)) { teacher = "Profe Sor Iris"; irisBusy.add(key); }
           }
           insertRow("scheduleEntries", { grade: g.grade, section: "A", tanda: g.tanda, weekday: day, startMin: start, endMin: end, subject: subj, teacherName: teacher, room: null, updatedAt: 1 });
         }
