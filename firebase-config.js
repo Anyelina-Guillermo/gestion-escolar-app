@@ -14,10 +14,10 @@
 //    local en cada equipo, igual que ahora. Ver MIGRACION.md, paso 2.
 // ============================================================================
 window.MGE_FIREBASE_CONFIG = {
-  apiKey: "",
-  authDomain: "",
-  projectId: "",
-  storageBucket: "",
-  messagingSenderId: "",
-  appId: "",
+  apiKey: "AIzaSyBmFvfrOdFU4X0-SD5ACrozmb1BzflNLso",
+  authDomain: "gestion-escolar-app-c7e02.firebaseapp.com",
+  projectId: "gestion-escolar-app-c7e02",
+  storageBucket: "gestion-escolar-app-c7e02.firebasestorage.app",
+  messagingSenderId: "882586402783",
+  appId: "1:882586402783:web:531fea79588b957fab0e6a",
 };
