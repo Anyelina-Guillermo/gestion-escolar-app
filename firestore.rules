@@ -1,0 +1,267 @@
+// ============================================================================
+// REGLAS DE SEGURIDAD — Firestore · «Mi Gestión Escolar» (plan Spark, gratis)
+// ----------------------------------------------------------------------------
+// Reflejan la MISMA matriz de permisos de la app:
+//   · Administradora: todo (única que toca usuarios, roles y CRM por escrito).
+//   · Directora: casi todo; CRM solo lectura; aprueba cuentas; no toca roles.
+//   · Coordinadora: Calendario y Horarios editables, asignaciones de Maestros
+//     editables; Matrícula y CRM solo lectura; SIN Asistencia, SIN Estudiantes,
+//     SIN Cobros y SIN Materiales.
+//   · Maestra: solo SUS grupos (grado|sección|tanda de su ficha): pasa su
+//     asistencia, edita logros y materiales de sus estudiantes; el resto,
+//     lectura de lo suyo o nada.
+//
+// Modelo de datos que esperan estas reglas:
+//   usuarios/{uid}  { nombre, roles: ["Administradora"|"Directora"|
+//                     "Coordinadora"|"Maestra"], estado: "pendiente"|"activa",
+//                     grupos: ["2.º|A|Matutina", ...] }  // solo maestras
+//   Cada registro de datos lleva `grupoKey` ("grado|sección|tanda") cuando
+//   pertenece a un grupo, y `updatedAt` (milisegundos) siempre.
+//
+// Regla de conflictos TAMBIÉN en la nube: una actualización solo se acepta
+// si su `updatedAt` es MAYOR que el guardado (el cambio más reciente gana;
+// un dato viejo jamás sobrescribe uno nuevo).
+//
+// Lo que las reglas NO pueden contar: los topes de cuentas (Administradora 1,
+// Directora 1, Coordinadora 3, Maestra sin límite) se verifican al APROBAR
+// cada cuenta (Firestore no cuenta documentos desde las reglas). Ninguna
+// cuenta entra sin aprobación, así que el tope se controla en ese paso.
+// ============================================================================
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Ayudantes ----------
+    function firmado() {
+      return request.auth != null;
+    }
+    function miFicha() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data;
+    }
+    function activa() {
+      return firmado() && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid))
+        && miFicha().get('estado', 'pendiente') == 'activa';
+    }
+    function tieneRol(rol) {
+      return activa() && rol in miFicha().get('roles', []);
+    }
+    function esAdmin()      { return tieneRol('Administradora'); }
+    function esDirectora()  { return tieneRol('Directora'); }
+    function esCoord()      { return tieneRol('Coordinadora'); }
+    function esMaestra()    { return tieneRol('Maestra'); }
+    function gestion()      { return esAdmin() || esDirectora(); }
+    // La maestra solo toca documentos de SUS grupos asignados.
+    function deSuGrupo(datos) {
+      return esMaestra()
+        && datos.get('grupoKey', '') in miFicha().get('grupos', []);
+    }
+    // Last-Write-Wins: la actualización debe ser MÁS reciente que la guardada.
+    function esMasReciente() {
+      return !('updatedAt' in resource.data)
+        || request.resource.data.get('updatedAt', 0) > resource.data.get('updatedAt', 0);
+    }
+    function conMarca() {
+      return request.resource.data.get('updatedAt', 0) is int
+        || request.resource.data.get('updatedAt', 0) is float;
+    }
+
+    // ---------- Cuentas y roles ----------
+    match /usuarios/{uid} {
+      // Cada quien lee su propia ficha (para saber si sigue «pendiente»);
+      // administradora y directora leen todas (solicitudes de aprobación).
+      allow get: if firmado() && (request.auth.uid == uid || gestion());
+      allow list: if gestion();
+      // Registrarse = crear SOLO la propia ficha, como «pendiente» y sin
+      // poder autoasignarse el rol Administradora. ÚNICA excepción: la
+      // cuenta FUNDADORA — si todavía no existe el documento
+      // ajustes/fundacion, la primera cuenta nace activa como
+      // Administradora (igual que en la app: el sistema vacío no tiene
+      // quién apruebe a la primera).
+      allow create: if firmado() && request.auth.uid == uid
+        && ((request.resource.data.get('estado', '') == 'pendiente'
+             && !('Administradora' in request.resource.data.get('roles', [])))
+            || (!exists(/databases/$(database)/documents/ajustes/fundacion)
+                && request.resource.data.get('estado', '') == 'activa'
+                && request.resource.data.get('roles', []) == ['Administradora']));
+      // Aprobar (estado y rol corregido) lo hacen administradora o
+      // directora; cambiar ROLES, solo la administradora; la propia ficha
+      // solo admite el nombre y su marca de cambio de contraseña.
+      allow update: if esAdmin()
+        || (esDirectora()
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['estado', 'roles', 'grupos', 'teacherPick', 'updatedAt']))
+        || (request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['nombre', 'mustChangePassword', 'updatedAt']));
+      // Eliminar cuentas: la administradora; la directora solo puede
+      // RECHAZAR solicitudes (cuentas todavía «pendiente»).
+      allow delete: if (esAdmin() && request.auth.uid != uid)
+        || (esDirectora() && resource.data.get('estado', '') == 'pendiente');
+    }
+
+    // Personal sin cuenta todavía (directoras/coordinadoras creadas por la
+    // administradora en «Roles y personal»): SOLO la administradora.
+    match /personal/{docId} {
+      allow read, write: if esAdmin();
+    }
+
+    // ---------- Estudiantes (el MÓDULO es invisible para la coordinadora;
+    // sus datos alimentan sus Informes de logros y Matrícula, igual que en
+    // el servidor de la app; Asistencia y Cobros sí le están cerrados) ----
+    match /estudiantes/{docId} {
+      allow read: if gestion() || esCoord() || deSuGrupo(resource.data);
+      allow create: if gestion() && conMarca();
+      allow update: if gestion() && esMasReciente();
+      allow delete: if gestion();
+    }
+
+    // ---------- Asistencia (coordinadora NO la ve; totales por tanda) ----
+    match /asistencia/{docId} {
+      allow read: if gestion() || deSuGrupo(resource.data);
+      allow create: if (gestion() || deSuGrupo(request.resource.data)) && conMarca();
+      allow update: if (gestion() || deSuGrupo(resource.data)) && esMasReciente();
+      allow delete: if gestion();
+    }
+
+    // ---------- Historial de promociones y cambios ----------
+    match /historial/{docId} {
+      allow read: if gestion() || esCoord();
+      allow create: if gestion() && conMarca();
+      allow update, delete: if esAdmin();
+    }
+
+    // ---------- Horarios (coordinadora edita; eliminar, gestión) ----------
+    match /horarios/{docId} {
+      allow read: if activa();
+      allow create: if (gestion() || esCoord()) && conMarca();
+      allow update: if (gestion() || esCoord()) && esMasReciente();
+      allow delete: if gestion();
+    }
+
+    // ---------- Calendario académico y sus categorías ----------
+    match /calendario/{docId} {
+      allow read: if activa();
+      allow create: if (gestion() || esCoord()) && conMarca();
+      allow update: if (gestion() || esCoord()) && esMasReciente();
+      allow delete: if gestion() || esCoord();
+    }
+
+    // ---------- Cobros: SOLO administradora y directora ----------
+    match /cobros/{docId} {
+      allow read: if gestion();
+      allow create: if gestion() && conMarca();
+      allow update: if gestion() && esMasReciente();
+      allow delete: if esAdmin();
+    }
+    match /pagos/{docId} {
+      allow read: if gestion();
+      allow create: if gestion() && conMarca();
+      allow update: if gestion() && esMasReciente();
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Materiales (coordinadora NO lo ve; maestra, los suyos) ----
+    match /materiales/{docId} {
+      allow read: if gestion() || deSuGrupo(resource.data);
+      allow create: if (gestion() || deSuGrupo(request.resource.data)) && conMarca();
+      allow update: if (gestion() || deSuGrupo(resource.data)) && esMasReciente();
+      allow delete: if gestion();
+    }
+
+    // ---------- Logros y premios (maestra: control total de los suyos) ----
+    match /logros/{docId} {
+      allow read: if gestion() || esCoord() || deSuGrupo(resource.data);
+      allow create: if (gestion() || deSuGrupo(request.resource.data)) && conMarca();
+      allow update: if (gestion() || deSuGrupo(resource.data)) && esMasReciente();
+      allow delete: if gestion() || deSuGrupo(resource.data);
+    }
+
+    // ---------- CRM de Admisión: escribe SOLO la administradora ----------
+    match /prospectos/{docId} {
+      allow read: if gestion() || esCoord();
+      allow create: if esAdmin() && conMarca();
+      allow update: if esAdmin() && esMasReciente();
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Bandeja de importación «Pendientes de revisión» ----------
+    match /importaciones/{docId} {
+      allow read, write: if gestion();
+    }
+
+    // ---------- Configuración (cuota, mora, listas editables) ----------
+    // La configuración la lee cualquier cuenta activa (la app la muestra a
+    // todos los roles); la escribe solo la administradora.
+    match /ajustes/{docId} {
+      allow read: if activa();
+      allow write: if esAdmin();
+    }
+    // Marca de fundación: existe desde que nace la primera cuenta. Se lee
+    // firmada (para saber si el sistema ya tiene cuentas) y solo se puede
+    // CREAR una vez, cuando aún no existe; nadie la edita ni la borra.
+    match /ajustes/fundacion {
+      allow get: if firmado();
+      allow create: if firmado()
+        && !exists(/databases/$(database)/documents/ajustes/fundacion);
+      allow update, delete: if false;
+    }
+
+    // ---------- Maestras (fichas y asignaciones) ----------
+    // Las lee cualquier cuenta activa (el horario y las derivaciones las
+    // necesitan); las editan gestión y coordinadora (como en Maestros);
+    // eliminar fichas, solo la administradora.
+    match /maestras/{docId} {
+      allow read: if activa();
+      allow create: if (gestion() || esCoord()) && conMarca();
+      allow update: if (gestion() || esCoord()) && esMasReciente();
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Matrícula inicial por maestra (conteos) ----------
+    match /matriculas/{docId} {
+      allow read: if activa();
+      allow write: if esAdmin();
+    }
+
+    // ---------- Categorías propias del calendario ----------
+    match /categorias/{docId} {
+      allow read: if activa();
+      allow write: if gestion() || esCoord();
+    }
+
+    // ---------- Credenciales de respaldo (provisional / clave de la app) --
+    // Las contraseñas REALES viven SOLO en Firebase Authentication. Este
+    // documento guarda, cuando la administradora pone una PROVISIONAL, su
+    // huella con sal (temporal: se borra al cambiar la contraseña), para
+    // que la persona pueda entrar en su equipo y cambiarla, como en la app.
+    // Leerlo exige estar firmado (aunque sea anónimo, en la pantalla de
+    // acceso); escribirlo, la administradora, la propia cuenta, o el
+    // canje de una provisional vigente por la clave nueva (solo campos de
+    // credencial: el canje es de un solo uso porque borra la provisional).
+    match /credenciales/{username} {
+      allow get: if firmado();
+      allow create: if esAdmin();
+      allow update: if esAdmin()
+        || request.auth.uid == resource.data.get('uid', '')
+        || (firmado()
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['hash', 'salt', 'provHash', 'provSalt', 'mustChange', 'credentialMode', 'updatedAt']));
+      allow delete: if esAdmin() || request.auth.uid == resource.data.get('uid', '');
+    }
+
+    // ---------- Alertas de intentos fallidos de ingreso ----------
+    // Las crea/actualiza cualquier sesión firmada (el intento ocurre ANTES
+    // de entrar, con firma anónima); las lee y borra solo la administradora.
+    match /alertas/{docId} {
+      allow get, list: if esAdmin();
+      allow create, update: if firmado() && conMarca();
+      allow delete: if esAdmin();
+    }
+
+    // Todo lo demás: cerrado.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

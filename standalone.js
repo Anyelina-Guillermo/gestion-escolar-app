@@ -1,0 +1,2416 @@
+// ============================================================================
+// CAPA AUTÓNOMA — «Mi Gestión Escolar» (SOLO vive en la copia desplegable)
+// ----------------------------------------------------------------------------
+// Este archivo es el «servidor» de la copia publicada: intercepta las
+// llamadas de datos de la app (POST ./actions) y las responde en el propio
+// equipo, sin depender del servidor de Muse.
+//
+//   · MODO LOCAL (sin credenciales de Firebase en firebase-config.js):
+//     todo vive en este equipo (IndexedDB), primero local siempre, con la
+//     MISMA lógica de cuentas, roles, aprobaciones, topes y permisos de la
+//     versión de Muse. Las contraseñas se guardan SOLO como huella
+//     irreversible (SHA-256 con sal), igual que en el servidor.
+//
+//   · MODO NUBE (con credenciales pegadas): las cuentas viven en Firebase
+//     Authentication (las contraseñas SOLO las guarda Firebase) y los datos
+//     se sincronizan con Firestore (plan Spark) aplicando la regla de la
+//     dueña: gana el cambio MÁS RECIENTE (updatedAt en milisegundos,
+//     Last-Write-Wins), con las reglas de deploy/firestore.rules.
+//
+// La app de Muse NO usa este archivo: su funcionamiento queda intacto.
+// ============================================================================
+(function () {
+  "use strict";
+  if (window.__MGE_STANDALONE__) return;
+  window.__MGE_STANDALONE__ = true;
+
+  // ------------------------------------------------------------------ utilidades
+  const ROLES = ["Administradora", "Directora", "Coordinadora", "Maestra"];
+  const ROLE_LIMITS = { Administradora: 1, Directora: 1, Coordinadora: 3, Maestra: null };
+  const BASE_CATS = ["Exámenes", "Vacaciones/Feriado", "Evento", "Trimestre"];
+  const JORNADA_START = 465, JORNADA_END = 1050;
+  const nowMs = () => Date.now();
+  const todayISO = () => new Date().toISOString().slice(0, 10);
+  const isoFromTs = (ts) => new Date(ts).toISOString().slice(0, 10);
+  function parseArr(s) {
+    if (Array.isArray(s)) return s.filter((x) => typeof x === "string");
+    try { const v = JSON.parse(s ?? "[]"); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : []; }
+    catch { return []; }
+  }
+  const normPersonName = (s) => String(s ?? "").toLowerCase().replace(/^profe\s+/i, "").trim();
+  function schoolYearForISO(iso) {
+    const y = Number(String(iso).slice(0, 4)); const m = Number(String(iso).slice(5, 7));
+    const start = m >= 9 ? y : y - 1;
+    return `${start}-${start + 1}`;
+  }
+  function groupLabel(s) { return `${s.grade} ${s.section} · ${s.tanda}`; }
+  function grupoKeyOf(s) { return `${s.grade}|${s.section}|${s.tanda}`; }
+  function parseGroupLabel(label) {
+    if (!label) return null;
+    const parts = String(label).split(" · ");
+    const left = parts[0] ?? ""; const tanda = parts[1] ?? "";
+    if (!left || !tanda) return null;
+    const idx = left.lastIndexOf(" ");
+    if (idx < 0) return null;
+    return { grade: left.slice(0, idx), section: left.slice(idx + 1), tanda };
+  }
+  const sameGroup = (a, b) => !!a && !!b && a.grade === b.grade && a.section === b.section && a.tanda === b.tanda;
+  async function sha256Hex(text) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  const hashPassword = (password, salt) => sha256Hex(`${salt}::${password}`);
+  const newSalt = () => crypto.randomUUID().replace(/-/g, "");
+  const newToken = () => `${crypto.randomUUID()}-${crypto.randomUUID()}`;
+
+  // ------------------------------------------------------------------ base local
+  // Tablas (mismas filas que el servidor). Cada fila lleva `updatedAt` (ms):
+  // es la marca de la regla «el cambio más reciente gana» al sincronizar.
+  const TABLES = ["users", "sessions", "teachers", "students", "attendance", "monthStatus",
+    "payments", "moraPayments", "achievements", "scheduleEntries", "calendarEvents",
+    "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows",
+    "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
+  let DB = null; // { tables: {name: [rows]}, seq: {name: n}, tombstones: [{table,id,updatedAt}] }
+  const dirty = new Set(); // "tabla:id" pendientes de subir a la nube
+
+  function emptyDb() {
+    const tables = {}; const seq = {};
+    for (const t of TABLES) { tables[t] = []; seq[t] = 0; }
+    return { tables, seq, tombstones: [] };
+  }
+  function nextId(table) { DB.seq[table] = (DB.seq[table] ?? 0) + 1; return DB.seq[table]; }
+  function insertRow(table, row) {
+    if (row.id == null) row.id = nextId(table);
+    else DB.seq[table] = Math.max(DB.seq[table] ?? 0, row.id);
+    if (row.updatedAt == null) row.updatedAt = nowMs();
+    DB.tables[table].push(row);
+    markDirty(table, row.id);
+    return row;
+  }
+  function updateRow(table, id, fields) {
+    const row = DB.tables[table].find((r) => r.id === id);
+    if (!row) return null;
+    Object.assign(row, fields);
+    row.updatedAt = nowMs();
+    markDirty(table, id);
+    return row;
+  }
+  function deleteRow(table, id) {
+    const i = DB.tables[table].findIndex((r) => (table === "studentMaterials" ? r.studentId === id : r.id === id));
+    if (i === -1) return;
+    const [row] = DB.tables[table].splice(i, 1);
+    // El docId de la nube se calcula con la fila todavía viva (algunas
+    // colecciones se nombran por claves compuestas, no por el id local).
+    let docId = null;
+    try { const m = mapFor(table); if (m && row) docId = m.docId(row); } catch { docId = null; }
+    DB.tombstones.push({ table, id, docId, updatedAt: nowMs() });
+    dirty.add(`del:${table}:${id}`);
+    scheduleSave();
+    schedulePush();
+  }
+  function markDirty(table, id) { dirty.add(`${table}:${id}`); scheduleSave(); schedulePush(); }
+  function findRow(table, id) { return DB.tables[table].find((r) => r.id === id) ?? null; }
+
+  // Persistencia: IndexedDB (principal) con respaldo en localStorage.
+  const IDB_NAME = "mge-autonoma"; const LS_KEY = "mge_local_db_v1";
+  let idb = null;
+  function idbOpen() {
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => { req.result.createObjectStore("kv"); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch { resolve(null); }
+    });
+  }
+  function idbSet(key, value) {
+    return new Promise((resolve) => {
+      if (!idb) return resolve(false);
+      try {
+        const tx = idb.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(value, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch { resolve(false); }
+    });
+  }
+  function idbGet(key) {
+    return new Promise((resolve) => {
+      if (!idb) return resolve(null);
+      try {
+        const req = idb.transaction("kv", "readonly").objectStore("kv").get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch { resolve(null); }
+    });
+  }
+  let saveTimer = null;
+  function scheduleSave() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => { saveTimer = null; void persistDb(); }, 120);
+  }
+  async function persistDb() {
+    if (!DB) return;
+    const raw = JSON.stringify(DB);
+    const ok = await idbSet("db", raw);
+    if (!ok) { try { localStorage.setItem(LS_KEY, raw); } catch { /* sin espacio: sigue en memoria */ } }
+  }
+  let dbReadyResolve;
+  const dbReady = new Promise((r) => { dbReadyResolve = r; });
+  (async function initDb() {
+    idb = await idbOpen();
+    let raw = await idbGet("db");
+    if (!raw) { try { raw = localStorage.getItem(LS_KEY); } catch { raw = null; } }
+    if (raw) {
+      try { DB = JSON.parse(raw); } catch { DB = null; }
+    }
+    if (!DB || typeof DB !== "object" || !DB.tables) DB = emptyDb();
+    for (const t of TABLES) { if (!Array.isArray(DB.tables[t])) DB.tables[t] = []; if (typeof DB.seq[t] !== "number") DB.seq[t] = DB.tables[t].reduce((m, r) => Math.max(m, r.id ?? 0), 0); }
+    if (!Array.isArray(DB.tombstones)) DB.tombstones = [];
+    dbReadyResolve();
+  })();
+
+  // ------------------------------------------------------------------ ajustes
+  function getSettingsMap() {
+    const out = {};
+    for (const r of DB.tables.settings) out[r.key] = r.value;
+    return out;
+  }
+  function setSetting(key, value) {
+    const row = DB.tables.settings.find((r) => r.key === key);
+    if (row) { row.value = value; row.updatedAt = nowMs(); }
+    else insertRow("settings", { key, value });
+    dirty.add("settings:general"); scheduleSave(); schedulePush();
+  }
+
+  // ------------------------------------------------------------------ semilla de ejemplo
+  // La MISMA semilla determinista de la versión de Muse (127 estudiantes de
+  // ejemplo, 8 maestras, horario, calendario, CRM, pagos y asistencia de
+  // muestra). NUNCA siembra cuentas: cada persona se registra ella misma.
+  function mulberry32(seed) {
+    return function () {
+      let t = (seed += 0x6d2b79f5);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const GROUPS = [
+    { grade: "Pre-Kínder", level: "Inicial", tanda: "Matutina" },
+    { grade: "Pre-Kínder", level: "Inicial", tanda: "Vespertina" },
+    { grade: "Kínder", level: "Inicial", tanda: "Matutina" },
+    { grade: "Kínder", level: "Inicial", tanda: "Vespertina" },
+    { grade: "Pre-Primero", level: "Inicial", tanda: "Matutina" },
+    { grade: "Pre-Primero", level: "Inicial", tanda: "Vespertina" },
+    { grade: "1.º", level: "Primaria", tanda: "Matutina" },
+    { grade: "1.º", level: "Primaria", tanda: "Vespertina" },
+    { grade: "2.º", level: "Primaria", tanda: "Matutina" },
+    { grade: "3.º", level: "Primaria", tanda: "Matutina" },
+    { grade: "3.º", level: "Primaria", tanda: "Vespertina" },
+    { grade: "4.º", level: "Primaria", tanda: "Vespertina" },
+    { grade: "5.º", level: "Primaria", tanda: "Matutina" },
+  ];
+  const GROUP_COUNTS = [10, 10, 10, 10, 10, 10, 10, 10, 9, 10, 10, 9, 9];
+  const GIRL_NAMES = ["María Fernanda", "Valentina", "Sofía", "Isabella", "Camila", "Lucía", "Martina", "Emma", "Mía", "Amelia", "Ashley", "Brianna", "Yamileth", "Esmeralda", "Perla", "Ámbar", "Noelia", "Dariana", "Yuleidy", "Franyelis", "Rosmery", "Anabel", "Génesis", "Kiara", "Luna", "Alondra", "Melany", "Scarlett", "Aitana", "Zoe"];
+  const BOY_NAMES = ["Santiago", "Mateo", "Sebastián", "Alejandro", "Diego", "Gabriel", "Adrián", "Lucas", "Thiago", "Enmanuel", "Yadiel", "Jostin", "Brayan", "Wilmer", "Starlin", "Dauris", "Elian", "Josué", "Ángel", "Dylan", "Iker", "Liam", "Noah", "Ethan", "Gael", "Dante", "Bruno", "Alan", "Cristopher", "Yandel"];
+  const SURNAMES = ["Rodríguez", "Pérez", "García", "Fernández", "González", "Martínez", "Sánchez", "Ramírez", "Torres", "Vásquez", "Castillo", "Reyes", "Jiménez", "Morales", "Herrera", "Medina", "Guerrero", "Ortiz", "Núñez", "Méndez", "Chávez", "Guillén", "Santos", "Beltré", "De la Cruz", "Rosario", "Encarnación", "Paulino", "Cabrera", "Mejía", "Aquino", "Batista", "Polanco", "Ventura", "Feliz", "Cuevas", "Matos", "Peralta", "Sosa", "Valdez", "Ramos", "Peña", "Brito", "Lora", "Marte", "Arias", "Suero"];
+  const TEACHER_SEED = [
+    { name: "Profe Paola", kind: "aula", grades: ["Pre-Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Kínder|Matutina", "Pre-Kínder|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
+    { name: "Profe Yocaira", kind: "aula", grades: ["Kínder"], tandas: ["Matutina", "Vespertina"], groups: ["Kínder|Matutina", "Kínder|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
+    { name: "Profe Albania", kind: "aula", grades: ["Pre-Primero"], tandas: ["Matutina", "Vespertina"], groups: ["Pre-Primero|Matutina", "Pre-Primero|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Formación Humana"] },
+    { name: "Profe Marideli", kind: "aula", grades: ["1.º"], tandas: ["Matutina", "Vespertina"], groups: ["1.º|Matutina", "1.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
+    { name: "Profe Sor Iris", kind: "aula", grades: ["2.º", "3.º"], tandas: ["Matutina", "Vespertina"], groups: ["2.º|Matutina", "3.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
+    { name: "Profe Dariana", kind: "aula", grades: ["3.º", "4.º"], tandas: ["Matutina", "Vespertina"], groups: ["3.º|Matutina", "4.º|Vespertina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
+    { name: "Profe Jennifer", kind: "aula", grades: ["5.º"], tandas: ["Matutina"], groups: ["5.º|Matutina"], subjects: ["Lengua Española", "Matemática", "Ciencias Naturales", "Ciencias Sociales", "Inglés", "Formación Humana"] },
+    { name: "Profe Rosa Julia", kind: "especial", grades: ["Pre-Kínder", "Kínder", "Pre-Primero", "1.º", "2.º", "3.º", "4.º", "5.º"], tandas: ["Matutina", "Vespertina"], groups: [], subjects: ["Educación Física", "Educación Artística"] },
+  ];
+  function distribution(grade) {
+    if (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(grade)) {
+      return [["Lengua Española", 5], ["Matemática", 5], ["Ciencias Sociales", 3], ["Ciencias Naturales", 3], ["Educación Artística", 3], ["Educación Física", 3], ["Formación Humana", 2], ["Inglés", 1]];
+    }
+    if (["1.º", "2.º", "3.º"].includes(grade)) {
+      return [["Lengua Española", 6], ["Matemática", 6], ["Ciencias Sociales", 3], ["Ciencias Naturales", 3], ["Educación Artística", 2], ["Educación Física", 2], ["Formación Humana", 1], ["Inglés", 2]];
+    }
+    return [["Lengua Española", 5], ["Matemática", 5], ["Ciencias Sociales", 3], ["Ciencias Naturales", 3], ["Educación Artística", 2], ["Educación Física", 2], ["Formación Humana", 1], ["Inglés", 4]];
+  }
+  function slotsFor(tanda, level) {
+    if (tanda === "Matutina") {
+      return level === "Inicial" ? [[480, 525], [525, 570], [600, 645], [645, 690], [690, 720]] : [[480, 525], [525, 570], [570, 615], [640, 685], [685, 720]];
+    }
+    return level === "Inicial" ? [[840, 885], [885, 930], [960, 1005], [1005, 1050]] : [[840, 885], [885, 930], [930, 975], [1000, 1040]];
+  }
+  function teacherForGroup(grade, tanda) {
+    const key = `${grade}|${tanda}`;
+    for (const t of TEACHER_SEED) if (t.kind === "aula" && t.groups.includes(key)) return t.name;
+    return "Profe Paola";
+  }
+  function ensureSeed() {
+    const settingsMap = getSettingsMap();
+    const setIfAbsent = (k, v) => { if (!(k in settingsMap)) setSetting(k, v); };
+    setIfAbsent("cuota", "3000");
+    setIfAbsent("mora", "200");
+    setIfAbsent("payment_methods", JSON.stringify(["Efectivo", "Transferencia Banreservas", "Transferencia Banco Popular"]));
+    setIfAbsent("payment_concepts", JSON.stringify(["Mensualidad", "Mora", "Cafetería", "Uniformes"]));
+    setIfAbsent("materials_list", JSON.stringify(["Cartulinas", "Folders", "Ega o silicón", "Sacapuntas", "Borradores", "Lápices", "Resmas de hojas de maquinilla", "Hojas de colores", "Cintas", "Pegantes", "Cinta doble cara"]));
+    setIfAbsent("cobros_start", "2026-10");
+    setIfAbsent("example_mode", "1");
+    if (DB.tables.teachers.length === 0) {
+      for (const t of TEACHER_SEED) {
+        insertRow("teachers", {
+          name: t.name, kind: t.kind, subjects: JSON.stringify(t.subjects), grades: JSON.stringify(t.grades),
+          tandas: JSON.stringify(t.tandas), sections: JSON.stringify(["A"]), groupsList: JSON.stringify(t.groups),
+          room: null, userId: null, isExample: 1, updatedAt: 1,
+        });
+      }
+    }
+    if (DB.tables.students.length > 0) return;
+    const rand = mulberry32(20261128);
+    const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+    const newStudents = [];
+    let boysLeft = 61, girlsLeft = 66, nameIdx = 0;
+    GROUPS.forEach((g, gi) => {
+      const count = GROUP_COUNTS[gi] ?? 9;
+      for (let i = 0; i < count; i++) {
+        const totalLeft = boysLeft + girlsLeft;
+        const wantBoy = totalLeft > 0 && rand() < boysLeft / totalLeft;
+        const sex = wantBoy && boysLeft > 0 ? "M" : "F";
+        if (sex === "M") boysLeft -= 1; else girlsLeft -= 1;
+        const first = sex === "M" ? pick(BOY_NAMES) : pick(GIRL_NAMES);
+        const s1 = SURNAMES[(nameIdx * 7 + gi * 3 + i) % SURNAMES.length];
+        const s2 = SURNAMES[(nameIdx * 11 + 5) % SURNAMES.length];
+        nameIdx += 1;
+        const isNew = rand() < 0.3;
+        newStudents.push({
+          firstNames: first, lastNames: `${s1} ${s2}`, sex, level: g.level, grade: g.grade, section: "A", tanda: g.tanda,
+          type: isNew ? "Nuevo" : "Reinscrito",
+          entryDate: isNew
+            ? `2026-0${8 + Math.floor(rand() * 2)}-${String(1 + Math.floor(rand() * 28)).padStart(2, "0")}`
+            : `202${3 + Math.floor(rand() * 3)}-08-${String(1 + Math.floor(rand() * 28)).padStart(2, "0")}`,
+          missing: "[]", status: "activo", isExample: 1, createdAt: nowMs(), updatedAt: 1,
+        });
+      }
+    });
+    for (const s of newStudents) insertRow("students", s);
+    const inserted = DB.tables.students.map((s) => ({ id: s.id, grade: s.grade, tanda: s.tanda, sex: s.sex }));
+    inserted.forEach((s, idx) => {
+      const r = mulberry32(5000 + idx);
+      if (idx % 17 === 3) {
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 10, status: "Pagado", payDate: "2026-11-20", moraFrom: "2026-11-11", moraTo: null, updatedAt: 1 });
+        insertRow("payments", { studentId: s.id, year: 2026, month: 10, payDate: "2026-11-20", concepts: JSON.stringify(["Mensualidad"]), uniformSub: null, method: "Efectivo", receiptLast4: null, receiptHolder: null, amountMonthly: 3000, amountMora: 0, amountExtra: 0, note: null, createdAt: nowMs(), updatedAt: 1 });
+      } else if (idx % 23 === 5) {
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 10, status: "En mora", payDate: null, moraFrom: "2026-11-11", moraTo: null, updatedAt: 1 });
+      } else {
+        const day = 25 + Math.floor(r() * 6);
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 10, status: "Pagado", payDate: `2026-10-${day}`, moraFrom: null, moraTo: null, updatedAt: 1 });
+        insertRow("payments", { studentId: s.id, year: 2026, month: 10, payDate: `2026-10-${day}`, concepts: JSON.stringify(["Mensualidad"]), uniformSub: null, method: idx % 3 === 0 ? "Transferencia Banreservas" : "Efectivo", receiptLast4: idx % 3 === 0 ? "4821" : null, receiptHolder: idx % 3 === 0 ? "Titular de ejemplo" : null, amountMonthly: 3000, amountMora: 0, amountExtra: 0, note: null, createdAt: nowMs(), updatedAt: 1 });
+      }
+      if (idx % 17 === 3 || idx % 23 === 5) {
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 11, status: "No pagado", payDate: null, moraFrom: null, moraTo: null, updatedAt: 1 });
+      } else if (idx % 4 !== 0) {
+        const day = 25 + Math.floor(r() * 5);
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 11, status: "Pagado", payDate: `2026-11-${day}`, moraFrom: null, moraTo: null, updatedAt: 1 });
+        insertRow("payments", { studentId: s.id, year: 2026, month: 11, payDate: `2026-11-${day}`, concepts: JSON.stringify(["Mensualidad"]), uniformSub: null, method: "Efectivo", receiptLast4: null, receiptHolder: null, amountMonthly: 3000, amountMora: 0, amountExtra: 0, note: null, createdAt: nowMs(), updatedAt: 1 });
+      } else {
+        insertRow("monthStatus", { studentId: s.id, year: 2026, month: 11, status: "No pagado", payDate: null, moraFrom: null, moraTo: null, updatedAt: 1 });
+      }
+    });
+    const days = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"];
+    inserted.forEach((s, idx) => {
+      const r = mulberry32(9000 + idx);
+      const chronic = idx % 31 === 7;
+      for (const d of days) {
+        const roll = r();
+        const status = chronic && roll < 0.55 ? "Ausente" : roll < 0.06 ? "Ausente" : roll < 0.13 ? "Tarde" : "Presente";
+        insertRow("attendance", { studentId: s.id, date: d, status, updatedAt: 1 });
+      }
+    });
+    const titles = [["Excelencia académica", "Mejor promedio del trimestre"], ["Mejor lector", "Leyó 10 libros en el trimestre"], ["Estrella de matemática", "Primer lugar en la olimpiada interna"], ["Buen compañero", "Ayudó a sus compañeros toda la semana"]];
+    inserted.slice(0, 24).forEach((s, i) => {
+      const t = titles[i % titles.length];
+      insertRow("achievements", { studentId: s.id, title: t[0], description: t[1], date: `2026-11-${String(10 + (i % 15)).padStart(2, "0")}`, createdBy: teacherForGroup(s.grade, s.tanda), createdAt: nowMs(), updatedAt: 1 });
+    });
+    const rosaBusy = new Set();
+    for (const g of GROUPS) {
+      const aula = teacherForGroup(g.grade, g.tanda);
+      const slots = slotsFor(g.tanda, g.level);
+      const bySubj = new Map();
+      for (const [subj, n] of distribution(g.grade)) bySubj.set(subj, n);
+      const spread = [];
+      while (spread.length < 25) {
+        for (const [subj] of distribution(g.grade)) {
+          const left = bySubj.get(subj) ?? 0;
+          if (left > 0 && spread.length < 25) { spread.push(subj); bySubj.set(subj, left - 1); }
+        }
+      }
+      let k = 0;
+      for (let day = 1; day <= 5; day++) {
+        for (const [start, end] of slots) {
+          const subj = spread[k] ?? "Lengua Española";
+          k += 1;
+          let teacher = aula;
+          if (subj === "Educación Física" || subj === "Educación Artística") {
+            const key = `${day}-${start}`;
+            if (!rosaBusy.has(key)) { teacher = "Profe Rosa Julia"; rosaBusy.add(key); }
+          }
+          insertRow("scheduleEntries", { grade: g.grade, section: "A", tanda: g.tanda, weekday: day, startMin: start, endMin: end, subject: subj, teacherName: teacher, room: null, updatedAt: 1 });
+        }
+      }
+    }
+    for (const ev of [
+      { title: "Exámenes trimestrales — Primaria", date: "2026-12-07", time: "08:00", category: "Exámenes" },
+      { title: "Exámenes trimestrales — Inicial", date: "2026-12-09", time: "08:00", category: "Exámenes" },
+      { title: "Fiesta de Navidad", date: "2026-12-18", time: "09:00", category: "Evento" },
+      { title: "Inicio de vacaciones de Navidad", date: "2026-12-21", time: "08:00", category: "Vacaciones/Feriado" },
+      { title: "Cierre del primer trimestre", date: "2026-12-11", time: "12:00", category: "Trimestre" },
+    ]) insertRow("calendarEvents", { ...ev, updatedAt: 1 });
+    const now = nowMs();
+    for (const p of [
+      { childName: "Niño/a de ejemplo 1", parentName: "Madre de ejemplo", phone: "809-555-0101", gradeInterest: "Kínder", stage: "Nuevo", status: "activo", reason: null, prevStage: null, notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 2", parentName: "Padre de ejemplo", phone: "809-555-0102", gradeInterest: "1.º", stage: "Contactado", status: "activo", reason: null, prevStage: null, notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 3", parentName: "Madre de ejemplo", phone: "809-555-0103", gradeInterest: "Pre-Primero", stage: "Seguimiento", status: "activo", reason: null, prevStage: null, notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 4", parentName: "Padre de ejemplo", phone: "809-555-0104", gradeInterest: "3.º", stage: "Entrevista", status: "activo", reason: null, prevStage: null, notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 5", parentName: "Madre de ejemplo", phone: "809-555-0105", gradeInterest: "2.º", stage: "Inscrito", status: "activo", reason: null, prevStage: null, notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 6", parentName: "Padre de ejemplo", phone: "809-555-0106", gradeInterest: "Pre-Kínder", stage: "Seguimiento", status: "no_continua", reason: "Cancelado", prevStage: "Seguimiento", notes: null, createdAt: now },
+      { childName: "Niño/a de ejemplo 7", parentName: "Madre de ejemplo", phone: "809-555-0107", gradeInterest: "4.º", stage: "Contactado", status: "no_continua", reason: "Abandonado", prevStage: "Contactado", notes: null, createdAt: now },
+    ]) insertRow("crmProspects", { ...p, updatedAt: 1 });
+    inserted.forEach((s, idx) => {
+      if (idx % 2 === 0) insertRow("studentMaterials", { studentId: s.id, situation: "trajo", items: JSON.stringify(["Cartulinas", "Folders", "Lápices", "Borradores"]), date: "2026-09-05", amount: null, updatedAt: 1 });
+      else if (idx % 7 === 0) insertRow("studentMaterials", { studentId: s.id, situation: "pago", items: JSON.stringify([]), date: "2026-09-06", amount: 1500, updatedAt: 1 });
+    });
+    const counts = new Map();
+    for (const s of inserted) {
+      const t = teacherForGroup(s.grade, s.tanda);
+      const key = `${t}|${s.tanda}`;
+      const cur = counts.get(key) ?? { boys: 0, girls: 0 };
+      if (s.sex === "M") cur.boys += 1; else cur.girls += 1;
+      counts.set(key, cur);
+    }
+    for (const [key, v] of counts) {
+      const [teacherName, tanda] = key.split("|");
+      if (!DB.tables.teacherEnrollments.some((e) => e.teacherName === teacherName && e.tanda === tanda)) {
+        insertRow("teacherEnrollments", { teacherName, tanda, boys: v.boys, girls: v.girls, updatedAt: 1 });
+      }
+    }
+    scheduleSave();
+  }
+
+  // ------------------------------------------------------------------ dominio (igual que el servidor)
+  function teacherGroups(t) {
+    const groups = parseArr(t.groupsList);
+    if (groups.length > 0) return new Set(groups);
+    const set = new Set();
+    for (const g of parseArr(t.grades)) for (const td of parseArr(t.tandas)) set.add(`${g}|${td}`);
+    return set;
+  }
+  function teacherRecordForUser(userId) {
+    return DB.tables.teachers.find((t) => t.userId === userId) ?? null;
+  }
+  function deriveTeacher(teachers, grade, tanda, section) {
+    const key = `${grade}|${tanda}`;
+    for (const t of teachers) {
+      if (t.kind !== "aula") continue;
+      const sections = parseArr(t.sections);
+      if (sections.length > 0 && !sections.includes(section)) continue;
+      if (teacherGroups(t).has(key)) return t.name;
+    }
+    return null;
+  }
+  function deriveEntryTeacher(teachers, e) {
+    const key = `${e.grade}|${e.tanda}`;
+    const sectionOk = (t) => { const secs = parseArr(t.sections); return secs.length === 0 || secs.includes(e.section); };
+    const teaches = (t) => parseArr(t.subjects).includes(e.subject);
+    for (const t of teachers) {
+      if (t.kind === "aula" && sectionOk(t) && teaches(t) && teacherGroups(t).has(key)) return t.name;
+    }
+    for (const t of teachers) {
+      if (sectionOk(t) && teaches(t) && parseArr(t.grades).includes(e.grade) && parseArr(t.tandas).includes(e.tanda)) return t.name;
+    }
+    return deriveTeacher(teachers, e.grade, e.tanda, e.section) ?? e.teacherName;
+  }
+  function studentIdsForTeacher(t) {
+    const groups = teacherGroups(t);
+    if (t.kind === "especial") {
+      const teachers = DB.tables.teachers;
+      for (const e of DB.tables.scheduleEntries) {
+        if (deriveEntryTeacher(teachers, e) === t.name) groups.add(`${e.grade}|${e.tanda}`);
+      }
+    }
+    const sections = new Set(parseArr(t.sections));
+    return DB.tables.students
+      .filter((s) => s.status === "activo" && groups.has(`${s.grade}|${s.tanda}`) && (sections.size === 0 || sections.has(s.section)))
+      .map((s) => s.id);
+  }
+  function ownStudentIds(userId) {
+    const t = teacherRecordForUser(userId);
+    if (!t) return [];
+    return studentIdsForTeacher(t);
+  }
+  function assertWithinJornada(tanda, startMin, endMin) {
+    const fuera = startMin < JORNADA_START || endMin > JORNADA_END
+      || (tanda === "Matutina" && endMin > 720)
+      || (tanda === "Vespertina" && startMin < 840);
+    if (fuera) throw new Error("Ese bloque queda fuera de la jornada (7:45 a. m. – 5:30 p. m.). La jornada termina a las 5:30 p. m.");
+  }
+  function missingFromValues(entryDate) { return entryDate ? [] : ["entryDate"]; }
+  function writeHistory(rows) {
+    for (const r of rows) {
+      const date = r.date ?? todayISO();
+      insertRow("historyLog", {
+        studentName: r.studentName, action: r.action, fromGroup: r.fromGroup ?? null, toGroup: r.toGroup ?? null,
+        date, schoolYear: schoolYearForISO(date), roleName: r.roleName, createdAt: nowMs(),
+      });
+    }
+  }
+  function activeRoleCounts() {
+    const counts = { Administradora: 0, Directora: 0, Coordinadora: 0, Maestra: 0 };
+    for (const u of DB.tables.users) {
+      if (u.status !== "activa") continue;
+      for (const r of parseArr(u.roles)) if (r in counts) counts[r] += 1;
+    }
+    return counts;
+  }
+  function roleFull(counts, role) {
+    const max = ROLE_LIMITS[role];
+    return max != null && counts[role] >= max;
+  }
+  function roleFullMessage(role) {
+    const max = ROLE_LIMITS[role];
+    return max === 1
+      ? `Ya hay una cuenta activa de ${role}: ese rol admite máximo ${max}.`
+      : `El cupo de ${role} está lleno: máximo ${max} cuentas activas.`;
+  }
+  function parseTeacherPick(raw) {
+    if (!raw) return { grades: [], subjects: [], tandas: [], sections: ["A"] };
+    try {
+      const v = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const arr = (x) => (Array.isArray(x) ? x.filter((s) => typeof s === "string") : []);
+      return { grades: arr(v.grades), subjects: arr(v.subjects), tandas: arr(v.tandas), sections: arr(v.sections).length ? arr(v.sections) : ["A"] };
+    } catch { return { grades: [], subjects: [], tandas: [], sections: ["A"] }; }
+  }
+  function gruposForProfile(teacherRec) {
+    // «grado|sección|tanda» de la ficha de maestra: lo que miran las reglas
+    // de Firestore para acotar lo que una maestra puede tocar en la nube.
+    if (!teacherRec) return [];
+    const out = [];
+    const sections = parseArr(teacherRec.sections);
+    const secs = sections.length ? sections : ["A"];
+    for (const g of teacherGroups(teacherRec)) {
+      const [grade, tanda] = g.split("|");
+      for (const s of secs) out.push(`${grade}|${s}|${tanda}`);
+    }
+    return out;
+  }
+  function attachTeacherRecord(user, tp) {
+    const groups = [];
+    for (const g of tp.grades) for (const td of tp.tandas) groups.push(`${g}|${td}`);
+    const match = DB.tables.teachers.find((t) => t.userId == null && normPersonName(t.name) === normPersonName(user.name));
+    if (match) {
+      updateRow("teachers", match.id, { userId: user.id });
+      return match.id;
+    }
+    const row = insertRow("teachers", {
+      name: user.name.startsWith("Profe") ? user.name : `Profe ${user.name}`,
+      kind: "aula", subjects: JSON.stringify(tp.subjects), grades: JSON.stringify(tp.grades),
+      tandas: JSON.stringify(tp.tandas), sections: JSON.stringify(tp.sections.length ? tp.sections : ["A"]),
+      groupsList: JSON.stringify(groups), room: null, userId: user.id, isExample: 0,
+    });
+    return row.id;
+  }
+  function linkStaffMemberByName(userId, name) {
+    const match = DB.tables.staffMembers.find((m) => m.userId == null && normPersonName(m.name) === normPersonName(name));
+    if (match) updateRow("staffMembers", match.id, { userId });
+  }
+
+  // Sesiones locales (30 días, renovables con el uso — igual que el servidor).
+  // En modo nube la sesión local se apoya en la sesión de Firebase Auth del
+  // equipo; cada equipo tiene las suyas y no interfieren entre sí.
+  const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+  const SESSION_RENEW_AFTER_MS = 24 * 3600 * 1000;
+  function requireSession(token) {
+    const sess = DB.tables.sessions.find((s) => s.token === token);
+    if (!sess) throw new Error("Sesión no válida. Vuelve a entrar.");
+    const now = nowMs();
+    if (now - sess.createdAt > SESSION_TTL_MS) {
+      deleteRow("sessions", sess.id);
+      throw new Error("Tu sesión venció. Vuelve a entrar.");
+    }
+    if (now - sess.createdAt > SESSION_RENEW_AFTER_MS) {
+      sess.createdAt = now; scheduleSave();
+    }
+    const user = findRow("users", sess.userId);
+    if (!user) throw new Error("Sesión no válida. Vuelve a entrar.");
+    return { user, role: sess.activeRole, token, sess };
+  }
+  function requireRole(info, allowed) {
+    if (!allowed.includes(info.role)) throw new Error("Tu rol no tiene permiso para esta acción.");
+  }
+  function makeSession(user, role) {
+    const token = newToken();
+    insertRow("sessions", { token, userId: user.id, activeRole: role, createdAt: nowMs() });
+    return {
+      token, needsRoleChoice: false, roles: parseArr(user.roles),
+      user: {
+        id: user.id, name: user.name, username: user.username, roles: parseArr(user.roles),
+        activeRole: role, mustChangePassword: user.mustChangePassword === 1,
+      },
+    };
+  }
+  function recordFailedLogin(username, accountExists) {
+    const key = String(username).toLowerCase();
+    const now = nowMs();
+    const row = DB.tables.failedLogins.find((f) => f.username === key);
+    if (row) { row.attempts += 1; row.lastAt = now; row.accountExists = accountExists ? 1 : 0; row.updatedAt = now; scheduleSave(); }
+    else {
+      const r = { username: key, accountExists: accountExists ? 1 : 0, attempts: 1, lastAt: now, updatedAt: now };
+      DB.tables.failedLogins.push(r); scheduleSave();
+    }
+    if (cloud.mode === "cloud") void cloud.recordAlert(username, accountExists);
+  }
+  function clearFailedLogin(username) {
+    const key = String(username).toLowerCase();
+    const i = DB.tables.failedLogins.findIndex((f) => f.username === key);
+    if (i !== -1) { DB.tables.failedLogins.splice(i, 1); scheduleSave(); }
+    if (cloud.mode === "cloud") void cloud.clearAlert(username);
+  }
+
+  function toStudentOut(s, teachers, window) {
+    return {
+      id: s.id, firstNames: s.firstNames, lastNames: s.lastNames, sex: s.sex, level: s.level,
+      grade: s.grade, section: s.section, tanda: s.tanda, type: s.type, entryDate: s.entryDate ?? null,
+      missing: parseArr(s.missing), status: s.status, isExample: s.isExample === 1,
+      teacherName: deriveTeacher(teachers, s.grade, s.tanda, s.section),
+      createdAt: s.createdAt,
+      activeFrom: window?.activeFrom ?? s.entryDate ?? isoFromTs(s.createdAt),
+      activeUntil: window?.activeUntil ?? null,
+    };
+  }
+
+  // ------------------------------------------------------------------ getData (réplica del servidor)
+  function buildGetData(info, args) {
+    let role = info.role;
+    let effUserId = info.user.id;
+    let previewTeacher = null;
+    if (args.viewAsRole) {
+      if (info.role !== "Administradora" || !parseArr(info.user.roles).includes("Administradora")) {
+        throw new Error("Solo la administradora puede usar «Ver como».");
+      }
+      role = args.viewAsRole;
+      if (args.viewAsUserId) effUserId = args.viewAsUserId;
+      if (args.viewAsTeacherId) {
+        previewTeacher = findRow("teachers", args.viewAsTeacherId);
+        if (previewTeacher?.userId) effUserId = previewTeacher.userId;
+      }
+    }
+    const settingsMap = getSettingsMap();
+    const cuota = Number(settingsMap["cuota"] ?? "3000") || 3000;
+    const mora = Number(settingsMap["mora"] ?? "200") || 200;
+    const exampleMode = (settingsMap["example_mode"] ?? "1") === "1";
+    const teacherRows = [...DB.tables.teachers].sort((a, b) => a.id - b.id);
+    const allStudents = [...DB.tables.students].sort((a, b) => String(a.lastNames).localeCompare(String(b.lastNames)));
+    const activeStudents = allStudents.filter((s) => s.status === "activo");
+    const isNewType = (t) => t === "Nuevo";
+    const isReType = (t) => t === "Reinscrito" || t === "Promovido";
+    const continuing = activeStudents.filter((s) => isReType(s.type)).length;
+    const gone = allStudents.filter((s) => s.status !== "activo").length;
+    const retencionPct = continuing + gone > 0 ? Math.round((continuing / (continuing + gone)) * 1000) / 10 : 100;
+    const groupMap = new Map();
+    for (const s of activeStudents) {
+      const key = `${s.grade}|${s.section}|${s.tanda}`;
+      const g = groupMap.get(key) ?? { grade: s.grade, section: s.section, tanda: s.tanda, ninos: 0, ninas: 0, total: 0 };
+      if (s.sex === "M") g.ninos += 1; else g.ninas += 1;
+      g.total += 1;
+      groupMap.set(key, g);
+    }
+    // Matrícula por vigencia: derivada de entryDate + historyLog (igual que el servidor).
+    const allHistRows = [...DB.tables.historyLog].sort((a, b) => (a.date === b.date ? a.id - b.id : a.date < b.date ? -1 : 1));
+    const ENTRY_ACTIONS = new Set(["Inscrito", "Reinscrito", "Pasa a reinscrito (nuevo año)"]);
+    const EXIT_ACTIONS = new Set(["Transferido", "Egresado", "Promovido a egresado", "Promovido"]);
+    const nameKey = (s) => `${s.firstNames} ${s.lastNames}`;
+    const movsByStudent = new Map();
+    const studentByName = new Map();
+    for (const s of allStudents) if (!studentByName.has(nameKey(s))) studentByName.set(nameKey(s), s);
+    for (const h of allHistRows) {
+      const arr = movsByStudent.get(h.studentName) ?? [];
+      arr.push({ date: h.date, action: h.action, from: parseGroupLabel(h.fromGroup), to: parseGroupLabel(h.toGroup) });
+      movsByStudent.set(h.studentName, arr);
+    }
+    const currentGroupOf = (s) => ({ grade: s.grade, section: s.section, tanda: s.tanda });
+    const groupAt = (s, dateISO) => {
+      const movs = movsByStudent.get(nameKey(s)) ?? [];
+      let g = currentGroupOf(s);
+      if (s.status !== "activo") {
+        const exits = movs.filter((m) => EXIT_ACTIONS.has(m.action));
+        const last = exits[exits.length - 1];
+        if (last?.from) g = last.from;
+      }
+      for (let i = movs.length - 1; i >= 0; i--) {
+        const m = movs[i];
+        if (!m) continue;
+        if (m.date <= dateISO) break;
+        if (m.from) g = m.from;
+      }
+      return g;
+    };
+    const enrolledInGroupAt = (s, G, dateISO) => {
+      const entry = s.entryDate ?? isoFromTs(s.createdAt);
+      if (entry > dateISO) return false;
+      if (!sameGroup(groupAt(s, dateISO), G)) return false;
+      let enrolled = true;
+      for (const m of movsByStudent.get(nameKey(s)) ?? []) {
+        if (m.date > dateISO) break;
+        if (m.date < entry) continue;
+        if (EXIT_ACTIONS.has(m.action) && sameGroup(m.from, G)) enrolled = false;
+        if (m.action.startsWith("Cambio") && sameGroup(m.from, G)) enrolled = false;
+        if ((ENTRY_ACTIONS.has(m.action) || m.action === "Promovido" || m.action.startsWith("Cambio")) && sameGroup(m.to, G)) enrolled = true;
+      }
+      return enrolled;
+    };
+    const windows = new Map();
+    for (const s of allStudents) {
+      const movs = movsByStudent.get(nameKey(s)) ?? [];
+      let from = s.entryDate ?? isoFromTs(s.createdAt);
+      const cur = groupAt(s, "9999-12-31");
+      for (const m of movs) {
+        if ((ENTRY_ACTIONS.has(m.action) || m.action === "Promovido" || m.action.startsWith("Cambio")) && sameGroup(m.to, cur) && m.date > from) from = m.date;
+      }
+      let until = null;
+      if (s.status !== "activo") {
+        const exits = movs.filter((m) => EXIT_ACTIONS.has(m.action));
+        until = exits[exits.length - 1]?.date ?? null;
+      }
+      windows.set(s.id, { activeFrom: from, activeUntil: until });
+    }
+    const currentSchoolYear = schoolYearForISO(todayISO());
+    const yearsSet = new Set([currentSchoolYear]);
+    for (const h of allHistRows) { yearsSet.add(h.schoolYear); yearsSet.add(schoolYearForISO(h.date)); }
+    for (const s of allStudents) yearsSet.add(schoolYearForISO(s.entryDate ?? isoFromTs(s.createdAt)));
+    const schoolYears = [...yearsSet].sort().reverse();
+    const entryText = (sex, reason) => (sex === "M" ? `Ingresó 1 niño (${reason})` : `Ingresó 1 niña (${reason === "Inscrito" ? "Inscrita" : "Reinscrita"})`);
+    const exitText = (sex, action) => action === "Transferido"
+      ? (sex === "M" ? "Salió 1 niño (Transferido de centro)" : "Salió 1 niña (Transferida de centro)")
+      : (sex === "M" ? "Salió 1 niño (Egresado)" : "Salió 1 niña (Egresada)");
+    const promovidoText = (sex, to) => `Salió 1 ${sex === "M" ? "niño" : "niña"} (Promovid${sex === "M" ? "o" : "a"}${to ? ` a ${to.grade}` : ""})`;
+    const cambioText = (sex, delta) => `${delta === 1 ? "Ingresó" : "Salió"} 1 ${sex === "M" ? "niño" : "niña"} (Cambio de grupo)`;
+    let enrollmentHistory = null;
+    if (role !== "Coordinadora") {
+      enrollmentHistory = [];
+      for (const Y of schoolYears) {
+        const startYear = Number(Y.slice(0, 4));
+        const cutoff = `${startYear}-09-07`;
+        const yearEnd = `${startYear + 1}-08-31`;
+        const cand = new Map();
+        const addCand = (g) => { if (g) cand.set(`${g.grade}|${g.section}|${g.tanda}`, g); };
+        for (const s of allStudents) {
+          addCand(groupAt(s, cutoff));
+          const entry = s.entryDate ?? isoFromTs(s.createdAt);
+          if (entry > cutoff && entry <= yearEnd) addCand(groupAt(s, entry));
+          if (Y === currentSchoolYear && s.status === "activo") addCand(currentGroupOf(s));
+        }
+        for (const h of allHistRows) {
+          if (h.date > cutoff && h.date <= yearEnd) { addCand(parseGroupLabel(h.fromGroup)); addCand(parseGroupLabel(h.toGroup)); }
+        }
+        for (const G of cand.values()) {
+          let ib = 0, ig = 0;
+          for (const s of allStudents) {
+            if (enrolledInGroupAt(s, G, cutoff)) { if (s.sex === "M") ib += 1; else ig += 1; }
+          }
+          const raw = [];
+          let ord = 0;
+          for (const s of allStudents) {
+            const entry = s.entryDate ?? isoFromTs(s.createdAt);
+            if (entry <= cutoff || entry > yearEnd) continue;
+            if (!sameGroup(groupAt(s, entry), G)) continue;
+            const movs = movsByStudent.get(nameKey(s)) ?? [];
+            if (movs.some((m) => ENTRY_ACTIONS.has(m.action) && m.date === entry)) continue;
+            raw.push({ date: entry, sex: s.sex, delta: 1, text: entryText(s.sex, s.type === "Reinscrito" ? "Reinscrito" : "Inscrito"), ord: ord++ });
+          }
+          for (const h of allHistRows) {
+            if (h.date <= cutoff || h.date > yearEnd) continue;
+            const sex = studentByName.get(h.studentName)?.sex ?? "M";
+            const from = parseGroupLabel(h.fromGroup);
+            const to = parseGroupLabel(h.toGroup);
+            if (ENTRY_ACTIONS.has(h.action)) {
+              if (sameGroup(to, G)) raw.push({ date: h.date, sex, delta: 1, text: entryText(sex, h.action === "Inscrito" ? "Inscrito" : "Reinscrito"), ord: ord++ });
+            } else if (h.action === "Transferido" || h.action === "Egresado" || h.action === "Promovido a egresado") {
+              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: exitText(sex, h.action), ord: ord++ });
+            } else if (h.action === "Promovido") {
+              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: promovidoText(sex, to), ord: ord++ });
+            } else if (h.action.startsWith("Cambio")) {
+              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: cambioText(sex, -1), ord: ord++ });
+              if (sameGroup(to, G)) raw.push({ date: h.date, sex, delta: 1, text: cambioText(sex, 1), ord: ord++ });
+            }
+          }
+          raw.sort((a, b) => (a.date === b.date ? a.ord - b.ord : a.date < b.date ? -1 : 1));
+          let cb = ib, cg = ig;
+          const lines = raw.map((r) => {
+            const prevBoys = cb, prevGirls = cg;
+            if (r.delta === 1) { if (r.sex === "M") cb += 1; else cg += 1; }
+            else if (r.sex === "M") cb = Math.max(0, cb - 1);
+            else cg = Math.max(0, cg - 1);
+            return { date: r.date, text: r.text, prevBoys, prevGirls, newBoys: cb, newGirls: cg };
+          });
+          if (ib + ig === 0 && lines.length === 0) continue;
+          enrollmentHistory.push({
+            schoolYear: Y, grade: G.grade, section: G.section, tanda: G.tanda,
+            teacherName: deriveTeacher(teacherRows, G.grade, G.tanda, G.section),
+            initialBoys: ib, initialGirls: ig, currentBoys: cb, currentGirls: cg, movements: lines,
+          });
+        }
+      }
+      if (role === "Maestra") {
+        const myTeacherRec = previewTeacher ?? teacherRows.find((t) => t.userId === effUserId);
+        const myGroups = myTeacherRec ? teacherGroups(myTeacherRec) : new Set();
+        const mySections = new Set(myTeacherRec ? parseArr(myTeacherRec.sections) : []);
+        enrollmentHistory = enrollmentHistory.filter(
+          (g) => myGroups.has(`${g.grade}|${g.tanda}`) && (mySections.size === 0 || mySections.has(g.section)),
+        );
+      }
+      enrollmentHistory.sort((a, b) => a.schoolYear === b.schoolYear
+        ? `${a.grade}|${a.tanda}|${a.section}`.localeCompare(`${b.grade}|${b.tanda}|${b.section}`, "es")
+        : b.schoolYear.localeCompare(a.schoolYear));
+    }
+    let ownIds = null;
+    if (role === "Maestra") {
+      ownIds = previewTeacher ? studentIdsForTeacher(previewTeacher) : ownStudentIds(effUserId);
+      const myTeacherRec = previewTeacher ?? teacherRows.find((t) => t.userId === effUserId);
+      if (myTeacherRec) {
+        const myGroups = teacherGroups(myTeacherRec);
+        const mySections = new Set(parseArr(myTeacherRec.sections));
+        for (const s of allStudents) {
+          if (s.status === "activo" || ownIds.includes(s.id)) continue;
+          const movs = movsByStudent.get(nameKey(s)) ?? [];
+          const exits = movs.filter((m) => EXIT_ACTIONS.has(m.action));
+          const last = exits[exits.length - 1];
+          if (last?.from && myGroups.has(`${last.from.grade}|${last.from.tanda}`) && (mySections.size === 0 || mySections.has(last.from.section))) ownIds.push(s.id);
+        }
+      }
+    }
+    const visibleStudents = (role === "Administradora" || role === "Directora" || role === "Coordinadora")
+      ? allStudents
+      : allStudents.filter((s) => (ownIds ?? []).includes(s.id));
+    const studentsOut = visibleStudents.map((s) => toStudentOut(s, teacherRows, windows.get(s.id)));
+    const visibleIds = new Set(studentsOut.map((s) => s.id));
+    const teacherOut = teacherRows.map((t) => {
+      const groups = teacherGroups(t);
+      const count = activeStudents.filter(
+        (s) => groups.has(`${s.grade}|${s.tanda}`) && (parseArr(t.sections).length === 0 || parseArr(t.sections).includes(s.section)),
+      ).length;
+      return {
+        id: t.id, name: t.name, kind: t.kind, subjects: parseArr(t.subjects), grades: parseArr(t.grades),
+        tandas: parseArr(t.tandas), sections: parseArr(t.sections), groups: [...groups], room: t.room ?? null,
+        userId: t.userId ?? null, isExample: t.isExample === 1, studentCount: t.kind === "aula" ? count : 0,
+      };
+    });
+    const visibleTeachers = role === "Maestra"
+      ? teacherOut.filter((t) => (previewTeacher ? t.id === previewTeacher.id : t.userId === effUserId))
+      : teacherOut;
+    const canCobros = role === "Administradora" || role === "Directora";
+    const canAttendance = role !== "Coordinadora";
+    const attRows = canAttendance ? DB.tables.attendance : [];
+    const visibleAttendance = role === "Maestra" ? attRows.filter((a) => visibleIds.has(a.studentId)) : attRows;
+    const msRows = canCobros ? DB.tables.monthStatus : [];
+    const payRows = canCobros ? [...DB.tables.payments].sort((a, b) => b.id - a.id) : [];
+    const mpRows = canCobros ? DB.tables.moraPayments : [];
+    const achRows = [...DB.tables.achievements].sort((a, b) => b.id - a.id);
+    const visibleAch = role === "Maestra" ? achRows.filter((a) => visibleIds.has(a.studentId)) : achRows;
+    const schedRows = [...DB.tables.scheduleEntries].sort((a, b) => (a.weekday - b.weekday) || (a.startMin - b.startMin));
+    const eventRows = [...DB.tables.calendarEvents].sort((a, b) => (a.date === b.date ? (a.time ?? "").localeCompare(b.time ?? "") : a.date < b.date ? -1 : 1));
+    const categories = [...new Set([...BASE_CATS, ...DB.tables.calendarCategories.map((c) => c.name)])];
+    const canCrm = role !== "Maestra";
+    const prospectRows = canCrm ? [...DB.tables.crmProspects].sort((a, b) => b.id - a.id) : null;
+    const canMaterials = role !== "Coordinadora";
+    const matRows = canMaterials ? DB.tables.studentMaterials : [];
+    const visibleMaterials = role === "Maestra" ? matRows.filter((m) => visibleIds.has(m.studentId)) : matRows;
+    const histRows = (role === "Administradora" || role === "Directora" || role === "Coordinadora")
+      ? [...DB.tables.historyLog].sort((a, b) => b.id - a.id).slice(0, 300) : [];
+    const importRowList = (role === "Administradora" || role === "Directora")
+      ? DB.tables.importRows.filter((r) => r.status === "pendiente").sort((a, b) => a.id - b.id) : [];
+    const canApprove = role === "Administradora" || role === "Directora";
+    const allUserRows = canApprove ? [...DB.tables.users].sort((a, b) => String(a.name).localeCompare(String(b.name))) : null;
+    const userRows = role === "Administradora" && allUserRows ? allUserRows.filter((u) => u.status === "activa") : null;
+    const pendingUserRows = allUserRows ? allUserRows.filter((u) => u.status === "pendiente") : null;
+    const activeCounts = allUserRows ? activeRoleCounts() : null;
+    const failedRows = role === "Administradora"
+      ? [...DB.tables.failedLogins].sort((a, b) => b.lastAt - a.lastAt).filter((f) => f.attempts >= 2) : null;
+    const staffRows = role === "Administradora" ? [...DB.tables.staffMembers].sort((a, b) => String(a.name).localeCompare(String(b.name))) : null;
+    const enrollRows = DB.tables.teacherEnrollments;
+    let matGroups = [...groupMap.values()];
+    if (role === "Maestra") {
+      const myGroups = new Set();
+      const myTeacher = teacherRows.find((t) => (previewTeacher ? t.id === previewTeacher.id : t.userId === effUserId));
+      if (myTeacher) for (const g of teacherGroups(myTeacher)) myGroups.add(g);
+      matGroups = matGroups.filter((g) => myGroups.has(`${g.grade}|${g.tanda}`));
+    }
+    return {
+      role, exampleMode,
+      settings: {
+        cuota, mora,
+        methods: parseArr(settingsMap["payment_methods"] ?? "[]"),
+        concepts: parseArr(settingsMap["payment_concepts"] ?? "[]"),
+        materialsList: parseArr(settingsMap["materials_list"] ?? "[]"),
+        cobrosStart: settingsMap["cobros_start"] ?? "2026-10",
+      },
+      students: studentsOut,
+      teachers: visibleTeachers,
+      enrollments: enrollRows.map((e) => ({ teacherName: e.teacherName, tanda: e.tanda, boys: e.boys, girls: e.girls })),
+      attendance: visibleAttendance.map((a) => ({ studentId: a.studentId, date: a.date, status: a.status })),
+      monthStatus: msRows.map((m) => ({ studentId: m.studentId, year: m.year, month: m.month, status: m.status, payDate: m.payDate ?? null, moraFrom: m.moraFrom ?? null, moraTo: m.moraTo ?? null })),
+      payments: payRows.map((p) => ({
+        id: p.id, studentId: p.studentId, year: p.year ?? null, month: p.month ?? null, payDate: p.payDate,
+        concepts: parseArr(p.concepts), uniformSub: p.uniformSub ?? null, method: p.method,
+        receiptLast4: p.receiptLast4 ?? null, receiptHolder: p.receiptHolder ?? null,
+        amountMonthly: p.amountMonthly, amountMora: p.amountMora, amountExtra: p.amountExtra,
+      })),
+      moraPayments: mpRows.map((m) => ({ studentId: m.studentId, originYear: m.originYear, originMonth: m.originMonth, amount: m.amount, payDate: m.payDate })),
+      achievements: visibleAch.map((a) => ({ id: a.id, studentId: a.studentId, title: a.title, description: a.description ?? null, date: a.date, createdBy: a.createdBy })),
+      schedule: schedRows.map((s) => ({
+        id: s.id, grade: s.grade, section: s.section, tanda: s.tanda, weekday: s.weekday,
+        startMin: s.startMin, endMin: s.endMin, subject: s.subject, teacherName: deriveEntryTeacher(teacherRows, s), room: s.room ?? null,
+      })),
+      events: eventRows.map((e) => ({ id: e.id, title: e.title, date: e.date, time: e.time ?? null, category: e.category })),
+      categories,
+      prospects: prospectRows ? prospectRows.map((p) => ({
+        id: p.id, childName: p.childName, parentName: p.parentName ?? null, phone: p.phone ?? null,
+        gradeInterest: p.gradeInterest ?? null, stage: p.stage, status: p.status, reason: p.reason ?? null,
+        prevStage: p.prevStage ?? null, notes: p.notes ?? null, createdAt: p.createdAt,
+      })) : null,
+      materials: visibleMaterials.map((m) => ({ studentId: m.studentId, situation: m.situation, items: parseArr(m.items), date: m.date ?? null, amount: m.amount ?? null })),
+      history: histRows.map((h) => ({ id: h.id, studentName: h.studentName, action: h.action, fromGroup: h.fromGroup ?? null, toGroup: h.toGroup ?? null, date: h.date, schoolYear: h.schoolYear, roleName: h.roleName })),
+      imports: importRowList.map((r) => {
+        let payload = {};
+        try {
+          const v = JSON.parse(r.payload);
+          for (const [k, val] of Object.entries(v)) payload[k] = typeof val === "string" ? val : String(val ?? "");
+        } catch { payload = {}; }
+        return { id: r.id, payload, missing: parseArr(r.missing), source: r.source ?? null, status: r.status };
+      }),
+      users: userRows ? userRows.map((u) => ({ id: u.id, name: u.name, username: u.username, roles: parseArr(u.roles), mustChangePassword: u.mustChangePassword === 1 })) : null,
+      loginAlerts: failedRows ? failedRows.map((f) => {
+        const acct = (allUserRows ?? []).find((u) => u.username === f.username);
+        return {
+          username: f.username, accountExists: f.accountExists === 1, attempts: f.attempts, lastAt: f.lastAt,
+          dismissible: !acct || acct.status === "pendiente",
+        };
+      }) : null,
+      staff: staffRows ? staffRows.map((m) => ({ id: m.id, name: m.name, role: m.role, userId: m.userId ?? null })) : null,
+      pendingRequests: pendingUserRows ? [...pendingUserRows].sort((a, b) => a.createdAt - b.createdAt).map((u) => ({
+        id: u.id, name: u.name, username: u.username, role: parseArr(u.roles)[0] ?? "Maestra", createdAt: u.createdAt,
+      })) : null,
+      roleLimits: activeCounts ? ROLES.map((r) => ({ role: r, used: activeCounts[r], max: ROLE_LIMITS[r] })) : null,
+      matricula: (role === "Coordinadora" || role === "Administradora" || role === "Directora")
+        ? {
+            total: activeStudents.length,
+            nuevosNinos: activeStudents.filter((s) => isNewType(s.type) && s.sex === "M").length,
+            nuevosNinas: activeStudents.filter((s) => isNewType(s.type) && s.sex === "F").length,
+            reinscritosNinos: activeStudents.filter((s) => isReType(s.type) && s.sex === "M").length,
+            reinscritosNinas: activeStudents.filter((s) => isReType(s.type) && s.sex === "F").length,
+            retencionPct, groups: matGroups,
+          }
+        : { total: 0, nuevosNinos: 0, nuevosNinas: 0, reinscritosNinos: 0, reinscritosNinas: 0, retencionPct: 0, groups: matGroups },
+      currentSchoolYear,
+      schoolYears,
+      enrollmentHistory,
+    };
+  }
+
+  // ------------------------------------------------------------------ acciones de datos
+  const ok = { ok: true };
+  const Actions = {
+    ensureSeedData: async () => { ensureSeed(); return ok; },
+
+    getData: async (args) => {
+      const info = requireSession(args.token);
+      return buildGetData(info, args);
+    },
+
+    // ---------- Estudiantes ----------
+    saveStudent: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const values = {
+        firstNames: args.firstNames, lastNames: args.lastNames, sex: args.sex, level: args.level,
+        grade: args.grade, section: args.section, tanda: args.tanda, type: args.type,
+        entryDate: args.entryDate ?? null, missing: JSON.stringify(missingFromValues(args.entryDate ?? null)),
+      };
+      const fullNameStr = `${args.firstNames} ${args.lastNames}`;
+      const groupStr = groupLabel({ grade: args.grade, section: args.section, tanda: args.tanda });
+      if (args.id) {
+        const old = findRow("students", args.id);
+        let status;
+        if (old && args.type !== old.type) {
+          status = args.type === "Transferido" || args.type === "Egresado" ? "historial" : "activo";
+        }
+        updateRow("students", args.id, status ? { ...values, status } : values);
+        if (old) {
+          const today = todayISO();
+          const oldGroup = groupLabel(old);
+          const completesEntry = old.status === "activo" && !old.entryDate && !!args.entryDate
+            && args.type !== "Transferido" && args.type !== "Egresado";
+          if (completesEntry) {
+            const prior = DB.tables.historyLog.filter((h) => h.studentName === `${old.firstNames} ${old.lastNames}`);
+            const hasEntry = prior.some((h) => h.action === "Inscrito" || h.action === "Reinscrito");
+            if (!hasEntry) {
+              writeHistory([{ studentName: fullNameStr, action: args.type === "Reinscrito" ? "Reinscrito" : "Inscrito", fromGroup: null, toGroup: groupStr, roleName: info.role, date: args.entryDate }]);
+            }
+          } else if (old.status === "activo" && (args.type === "Transferido" || args.type === "Egresado") && args.type !== old.type) {
+            writeHistory([{ studentName: fullNameStr, action: args.type, fromGroup: oldGroup, toGroup: null, roleName: info.role, date: today }]);
+          } else if (old.status !== "activo" && status === "activo") {
+            writeHistory([{ studentName: fullNameStr, action: "Reinscrito", fromGroup: null, toGroup: groupStr, roleName: info.role, date: args.entryDate ?? today }]);
+          } else if (old.status === "activo" && oldGroup !== groupStr) {
+            writeHistory([{ studentName: fullNameStr, action: "Cambio de grupo", fromGroup: oldGroup, toGroup: groupStr, roleName: info.role, date: today }]);
+          }
+        }
+        return { id: args.id };
+      }
+      const goesHistory = args.type === "Transferido" || args.type === "Egresado";
+      const row = insertRow("students", { ...values, status: goesHistory ? "historial" : "activo", isExample: 0, createdAt: nowMs() });
+      if (!goesHistory && args.entryDate) {
+        const action = args.type === "Reinscrito" ? "Reinscrito" : args.type === "Promovido" ? "Promovido" : "Inscrito";
+        writeHistory([{ studentName: fullNameStr, action, fromGroup: null, toGroup: groupStr, roleName: info.role, date: args.entryDate }]);
+      }
+      return { id: row.id };
+    },
+
+    deleteStudent: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements"]) {
+        for (const r of [...DB.tables[t]]) if (r.studentId === args.id) deleteRow(t, r.id);
+      }
+      for (const r of [...DB.tables.studentMaterials]) if (r.studentId === args.id) deleteRow("studentMaterials", r.studentId);
+      deleteRow("students", args.id);
+      return ok;
+    },
+
+    bulkStudentAction: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const NEXT = { "Pre-Kínder": "Kínder", "Kínder": "Pre-Primero", "Pre-Primero": "1.º", "1.º": "2.º", "2.º": "3.º", "3.º": "4.º", "4.º": "5.º", "5.º": "Egresado" };
+      const rows = DB.tables.students.filter((s) => args.ids.includes(s.id));
+      const hist = [];
+      let changed = 0;
+      for (const s of rows) {
+        const from = groupLabel(s);
+        let update = null, actionLabel = "", to = from;
+        if (args.action === "promover") {
+          const next = NEXT[s.grade];
+          if (!next) continue;
+          if (next === "Egresado") {
+            update = { type: "Egresado", status: "historial" };
+            actionLabel = "Promovido a egresado"; to = "Egresado";
+          } else {
+            const level = ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(next) ? "Inicial" : "Primaria";
+            const tandaOk = !(next === "2.º" && s.tanda === "Vespertina") && !(next === "4.º" && s.tanda === "Matutina") && !(next === "5.º" && s.tanda === "Vespertina");
+            update = { grade: next, level, type: "Promovido", ...(tandaOk ? {} : { tanda: next === "4.º" ? "Vespertina" : "Matutina" }) };
+            actionLabel = "Promovido";
+            to = groupLabel({ grade: next, section: s.section, tanda: update.tanda ?? s.tanda });
+          }
+        } else if (args.action === "reprobado") {
+          update = { type: "Reprobado" }; actionLabel = "Reprobado";
+        } else if (args.action === "cambiar_tanda" && args.targetTanda) {
+          update = { tanda: args.targetTanda }; actionLabel = "Cambio de tanda";
+          to = groupLabel({ grade: s.grade, section: s.section, tanda: args.targetTanda });
+        } else if (args.action === "cambiar_grado" && args.targetGrade) {
+          const level = ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(args.targetGrade) ? "Inicial" : "Primaria";
+          update = { grade: args.targetGrade, level }; actionLabel = "Cambio de grado";
+          to = groupLabel({ grade: args.targetGrade, section: s.section, tanda: s.tanda });
+        } else if (args.action === "transferido") {
+          update = { type: "Transferido", status: "historial" }; actionLabel = "Transferido"; to = "Fuera del centro (historial)";
+        } else if (args.action === "reinscrito") {
+          update = { type: "Reinscrito", status: "activo" }; actionLabel = "Pasa a reinscrito (nuevo año)";
+        }
+        if (!update) continue;
+        updateRow("students", s.id, update);
+        hist.push({ studentName: `${s.firstNames} ${s.lastNames}`, action: actionLabel, fromGroup: from, toGroup: to, roleName: info.role });
+        changed += 1;
+      }
+      writeHistory(hist);
+      return { changed };
+    },
+
+    // ---------- Importación ----------
+    addImportRows: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      for (const r of args.rows) {
+        insertRow("importRows", { payload: JSON.stringify(r.payload), missing: JSON.stringify(r.missing), source: args.source, status: "pendiente", createdAt: nowMs() });
+      }
+      return { added: args.rows.length };
+    },
+    updateImportRow: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      updateRow("importRows", args.id, { payload: JSON.stringify(args.payload), missing: JSON.stringify(args.missing) });
+      return ok;
+    },
+    incorporateImportRow: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const row = findRow("importRows", args.id);
+      if (!row) throw new Error("La fila ya no está pendiente.");
+      const p = JSON.parse(row.payload);
+      const missing = parseArr(row.missing).filter((f) => ["firstNames", "lastNames", "sex", "grade", "tanda", "entryDate"].includes(f));
+      const norm = (s) => String(s ?? "").toLowerCase().trim();
+      const dup = DB.tables.students.find(
+        (s) => norm(`${s.firstNames} ${s.lastNames}`) === norm(`${p["firstNames"] ?? ""} ${p["lastNames"] ?? ""}`) && s.grade === p["grade"] && s.tanda === p["tanda"],
+      );
+      if (dup) {
+        updateRow("importRows", args.id, { status: "duplicado" });
+        return { studentId: dup.id, duplicate: true, missing: [] };
+      }
+      const type = p["type"] ?? "Nuevo";
+      const goesHistory = type === "Transferido" || type === "Egresado";
+      const inserted = insertRow("students", {
+        firstNames: p["firstNames"] ?? "", lastNames: p["lastNames"] ?? "",
+        sex: p["sex"] === "M" ? "M" : "F",
+        level: p["level"] ?? (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(p["grade"] ?? "") ? "Inicial" : "Primaria"),
+        grade: p["grade"] ?? "", section: p["section"] ?? "A", tanda: p["tanda"] ?? "Matutina",
+        type, entryDate: p["entryDate"] || null, missing: JSON.stringify(missing),
+        status: goesHistory ? "historial" : "activo", isExample: 0, createdAt: nowMs(),
+      });
+      if (!goesHistory && p["entryDate"]) {
+        writeHistory([{
+          studentName: `${p["firstNames"] ?? ""} ${p["lastNames"] ?? ""}`,
+          action: type === "Reinscrito" ? "Reinscrito" : "Inscrito",
+          fromGroup: null,
+          toGroup: groupLabel({ grade: p["grade"] ?? "", section: p["section"] ?? "A", tanda: p["tanda"] ?? "Matutina" }),
+          roleName: info.role, date: p["entryDate"],
+        }]);
+      }
+      updateRow("importRows", args.id, { status: "incorporado" });
+      return { studentId: inserted.id, duplicate: false, missing };
+    },
+    deleteImportRow: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      deleteRow("importRows", args.id);
+      return ok;
+    },
+    initialRealLoad: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const ids = DB.tables.students.filter((s) => s.isExample === 1).map((s) => s.id);
+      if (ids.length > 0) {
+        for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements"]) {
+          for (const r of [...DB.tables[t]]) if (ids.includes(r.studentId)) deleteRow(t, r.id);
+        }
+        for (const r of [...DB.tables.studentMaterials]) if (ids.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
+        for (const id of ids) deleteRow("students", id);
+      }
+      for (const r of args.rows) {
+        const rowMissing = [...(!r.grade ? ["grade"] : []), ...(!r.entryDate ? ["entryDate"] : [])];
+        insertRow("students", {
+          firstNames: r.firstNames, lastNames: r.lastNames, sex: r.sex,
+          level: ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(r.grade) ? "Inicial" : "Primaria",
+          grade: r.grade, section: "A", tanda: r.tanda, type: r.type,
+          entryDate: r.entryDate ?? null, missing: JSON.stringify(rowMissing),
+          status: r.type === "Transferido" || r.type === "Egresado" ? "historial" : "activo",
+          isExample: 0, createdAt: nowMs(),
+        });
+      }
+      writeHistory(args.rows
+        .filter((r) => r.type !== "Transferido" && r.type !== "Egresado" && !!r.entryDate)
+        .map((r) => ({
+          studentName: `${r.firstNames} ${r.lastNames}`,
+          action: r.type === "Reinscrito" ? "Reinscrito" : "Inscrito",
+          fromGroup: null, toGroup: groupLabel({ grade: r.grade, section: "A", tanda: r.tanda }),
+          roleName: info.role, date: r.entryDate,
+        })));
+      setSetting("example_mode", "0");
+      setSetting("cobros_start", "2026-12");
+      for (const t of DB.tables.teachers) if (t.isExample === 1) updateRow("teachers", t.id, { isExample: 0 });
+      return { loaded: args.rows.length };
+    },
+    extractStudentsFromImage: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      // La lectura automática de fotos usa el modelo de la versión de Muse;
+      // la copia instalada no tiene ese servicio. La bandeja acepta CSV,
+      // Excel, PDF y texto pegado, que sí funcionan sin conexión.
+      throw new Error("La lectura de fotos no está disponible en la copia instalada. Sube la lista como Excel, PDF o texto pegado: entra igual a «Pendientes de revisión».");
+    },
+    storePdf: async (args) => {
+      requireSession(args.token);
+      const bin = atob(args.dataBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      return { url: URL.createObjectURL(blob) };
+    },
+
+    // ---------- Asistencia ----------
+    saveAttendance: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      let marks = args.marks;
+      if (info.role === "Maestra") {
+        const own = new Set(ownStudentIds(info.user.id));
+        marks = marks.filter((m) => own.has(m.studentId));
+      }
+      if (marks.length === 0) return { saved: 0 };
+      for (const m of marks) {
+        const existing = DB.tables.attendance.find((a) => a.studentId === m.studentId && a.date === args.date);
+        if (existing) updateRow("attendance", existing.id, { status: m.status });
+        else insertRow("attendance", { studentId: m.studentId, date: args.date, status: m.status });
+      }
+      return { saved: marks.length };
+    },
+
+    // ---------- Logros ----------
+    saveAchievement: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      if (info.role === "Maestra") {
+        const own = new Set(ownStudentIds(info.user.id));
+        if (!own.has(args.studentId)) throw new Error("Solo puedes registrar logros de tus estudiantes.");
+      }
+      if (args.id) {
+        const ach = findRow("achievements", args.id);
+        if (!ach) throw new Error("Ese logro ya no existe.");
+        if (ach.studentId !== args.studentId) throw new Error("Ese logro no es de este estudiante.");
+        if (info.role === "Maestra") {
+          const own = new Set(ownStudentIds(info.user.id));
+          if (!own.has(ach.studentId)) throw new Error("Solo puedes editar logros de tus estudiantes.");
+        }
+        updateRow("achievements", args.id, { title: args.title, description: args.description ?? null, date: args.date });
+        return { id: args.id };
+      }
+      const teacher = teacherRecordForUser(info.user.id);
+      const row = insertRow("achievements", {
+        studentId: args.studentId, title: args.title, description: args.description ?? null,
+        date: args.date, createdBy: teacher?.name ?? info.user.name, createdAt: nowMs(),
+      });
+      return { id: row.id };
+    },
+    deleteAchievement: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      if (info.role === "Maestra") {
+        const ach = findRow("achievements", args.id);
+        const own = new Set(ownStudentIds(info.user.id));
+        if (!ach || !own.has(ach.studentId)) throw new Error("Solo puedes eliminar logros de tus estudiantes.");
+      }
+      deleteRow("achievements", args.id);
+      return ok;
+    },
+
+    // ---------- Cobros (sin tocar su lógica acordada) ----------
+    registerPayment: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const settingsMap = getSettingsMap();
+      const cuota = Number(settingsMap["cuota"] ?? "3000") || 3000;
+      const hasMonthly = args.concepts.includes("Mensualidad");
+      const inserted = insertRow("payments", {
+        studentId: args.studentId, year: args.year, month: args.month, payDate: args.payDate,
+        concepts: JSON.stringify(args.concepts), uniformSub: args.uniformSub ?? null, method: args.method,
+        receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
+        amountMonthly: hasMonthly ? cuota : 0, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
+        note: null, createdAt: nowMs(),
+      });
+      const paymentId = inserted.id;
+      if (hasMonthly && args.year != null && args.month != null) {
+        const existing = DB.tables.monthStatus.find((m) => m.studentId === args.studentId && m.year === args.year && m.month === args.month);
+        if (existing) updateRow("monthStatus", existing.id, { status: "Pagado", payDate: args.payDate });
+        else insertRow("monthStatus", { studentId: args.studentId, year: args.year, month: args.month, status: "Pagado", payDate: args.payDate, moraFrom: null, moraTo: null });
+      }
+      let remaining = args.amountMora ?? 0;
+      for (const pm of args.pendingMora ?? []) {
+        if (remaining <= 0) break;
+        const pay = Math.min(remaining, pm.amount);
+        if (pay <= 0) continue;
+        insertRow("moraPayments", { studentId: args.studentId, originYear: pm.originYear, originMonth: pm.originMonth, amount: pay, payDate: args.payDate, paymentId });
+        remaining -= pay;
+        if (pay >= pm.amount) {
+          const msRow = DB.tables.monthStatus.find((m) => m.studentId === args.studentId && m.year === pm.originYear && m.month === pm.originMonth);
+          if (msRow) updateRow("monthStatus", msRow.id, { moraTo: args.payDate });
+        }
+      }
+      return { paymentId };
+    },
+    setMonthStatus: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const existing = DB.tables.monthStatus.find((m) => m.studentId === args.studentId && m.year === args.year && m.month === args.month);
+      const fields = { status: args.status, payDate: null, moraFrom: args.status === "En mora" ? (args.moraFrom ?? null) : null };
+      if (existing) updateRow("monthStatus", existing.id, fields);
+      else insertRow("monthStatus", { studentId: args.studentId, year: args.year, month: args.month, moraTo: null, ...fields });
+      return ok;
+    },
+    updateSettings: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      if (args.cuota != null) setSetting("cuota", String(args.cuota));
+      if (args.mora != null) setSetting("mora", String(args.mora));
+      if (args.methods) setSetting("payment_methods", JSON.stringify(args.methods));
+      if (args.concepts) setSetting("payment_concepts", JSON.stringify(args.concepts));
+      if (args.materialsList) setSetting("materials_list", JSON.stringify(args.materialsList));
+      return ok;
+    },
+
+    // ---------- Maestros ----------
+    saveTeacher: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const cross = [];
+      for (const g of args.grades) for (const td of args.tandas) cross.push(`${g}|${td}`);
+      let groups = cross;
+      if (args.id) {
+        const old = findRow("teachers", args.id);
+        if (old) {
+          const oldGroups = teacherGroups(old);
+          const oldCross = new Set();
+          for (const g of parseArr(old.grades)) for (const td of parseArr(old.tandas)) oldCross.add(`${g}|${td}`);
+          const kept = [...oldGroups].filter((g) => cross.includes(g));
+          const added = cross.filter((g) => !oldCross.has(g));
+          groups = [...new Set([...kept, ...added])];
+        }
+      }
+      const values = {
+        name: args.name, kind: args.kind,
+        subjects: JSON.stringify(args.subjects), grades: JSON.stringify(args.grades),
+        tandas: JSON.stringify(args.tandas), sections: JSON.stringify(args.sections.length ? args.sections : ["A"]),
+        groupsList: JSON.stringify(groups), room: args.room ?? null,
+      };
+      if (args.id) {
+        const old = findRow("teachers", args.id);
+        const oldName = old?.name;
+        updateRow("teachers", args.id, values);
+        if (oldName && oldName !== args.name) {
+          for (const e of DB.tables.scheduleEntries) {
+            if (e.teacherName === oldName) updateRow("scheduleEntries", e.id, { teacherName: args.name });
+          }
+        }
+        void cloud.syncTeacherProfileGrupos(args.id);
+        return { id: args.id };
+      }
+      const row = insertRow("teachers", { ...values, userId: null, isExample: 0 });
+      return { id: row.id };
+    },
+    deleteTeacher: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      deleteRow("teachers", args.id);
+      return ok;
+    },
+    setEnrollment: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const existing = DB.tables.teacherEnrollments.find((e) => e.teacherName === args.teacherName && e.tanda === args.tanda);
+      if (existing) updateRow("teacherEnrollments", existing.id, { boys: args.boys, girls: args.girls });
+      else insertRow("teacherEnrollments", { teacherName: args.teacherName, tanda: args.tanda, boys: args.boys, girls: args.girls });
+      return ok;
+    },
+
+    // ---------- Horarios ----------
+    saveScheduleEntry: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      if (args.endMin <= args.startMin) throw new Error("La hora de fin debe ser después de la de inicio.");
+      assertWithinJornada(args.tanda, args.startMin, args.endMin);
+      const values = {
+        grade: args.grade, section: args.section, tanda: args.tanda, weekday: args.weekday,
+        startMin: args.startMin, endMin: args.endMin, subject: args.subject,
+        teacherName: args.teacherName, room: args.room ?? null,
+      };
+      if (args.id) { updateRow("scheduleEntries", args.id, values); return { id: args.id }; }
+      const row = insertRow("scheduleEntries", values);
+      return { id: row.id };
+    },
+    deleteScheduleEntry: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      deleteRow("scheduleEntries", args.id);
+      return ok;
+    },
+    replaceSchedule: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      for (const e of args.entries) {
+        if (e.endMin <= e.startMin) throw new Error("Hay un bloque con la hora de fin antes de la de inicio.");
+        assertWithinJornada(e.tanda, e.startMin, e.endMin);
+      }
+      if (info.role === "Coordinadora" && args.entries.length < DB.tables.scheduleEntries.length) {
+        throw new Error("Tu rol puede editar el horario, pero no eliminar bloques.");
+      }
+      for (const r of [...DB.tables.scheduleEntries]) deleteRow("scheduleEntries", r.id);
+      for (const e of args.entries) insertRow("scheduleEntries", { ...e, room: e.room ?? null });
+      return { count: args.entries.length };
+    },
+
+    // ---------- Calendario ----------
+    saveEvent: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const values = { title: args.title, date: args.date, time: args.time ?? null, category: args.category };
+      if (args.id) { updateRow("calendarEvents", args.id, values); return { id: args.id }; }
+      const row = insertRow("calendarEvents", values);
+      return { id: row.id };
+    },
+    deleteEvent: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      deleteRow("calendarEvents", args.id);
+      return ok;
+    },
+    saveCategory: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      if (!DB.tables.calendarCategories.some((c) => c.name === args.name)) {
+        const row = { name: args.name, updatedAt: nowMs() };
+        DB.tables.calendarCategories.push(row);
+        dirty.add("calendarCategories:all"); scheduleSave(); schedulePush();
+      }
+      return ok;
+    },
+    renameCategory: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      if (BASE_CATS.includes(args.oldName)) throw new Error("Las categorías base no se renombran.");
+      if (BASE_CATS.includes(args.newName)) throw new Error("Ese nombre ya es una categoría base.");
+      if (args.oldName === args.newName) return ok;
+      const existing = DB.tables.calendarCategories;
+      if (existing.some((c) => c.name === args.newName)) throw new Error("Ya existe una categoría con ese nombre.");
+      const found = existing.find((c) => c.name === args.oldName);
+      if (!found) throw new Error("Esa categoría ya no existe.");
+      found.name = args.newName; found.updatedAt = nowMs();
+      dirty.add("calendarCategories:all");
+      for (const e of DB.tables.calendarEvents) if (e.category === args.oldName) updateRow("calendarEvents", e.id, { category: args.newName });
+      scheduleSave(); schedulePush();
+      return ok;
+    },
+    deleteCategory: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const i = DB.tables.calendarCategories.findIndex((c) => c.name === args.name);
+      if (i !== -1) {
+        DB.tables.calendarCategories.splice(i, 1);
+        dirty.add("calendarCategories:all"); scheduleSave(); schedulePush();
+      }
+      return ok;
+    },
+
+    // ---------- CRM de Admisión (escribe solo la administradora) ----------
+    saveProspect: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const values = {
+        childName: args.childName, parentName: args.parentName ?? null, phone: args.phone ?? null,
+        gradeInterest: args.gradeInterest ?? null, notes: args.notes ?? null,
+      };
+      if (args.id) { updateRow("crmProspects", args.id, values); return { id: args.id }; }
+      const row = insertRow("crmProspects", { ...values, stage: "Nuevo", status: "activo", reason: null, prevStage: null, createdAt: nowMs() });
+      return { id: row.id };
+    },
+    moveProspect: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const STAGES = ["Nuevo", "Contactado", "Seguimiento", "Entrevista", "Inscrito"];
+      const p = findRow("crmProspects", args.id);
+      if (!p) throw new Error("Prospecto no encontrado.");
+      let update = null;
+      if (args.move === "avanzar") {
+        const i = STAGES.indexOf(p.stage);
+        if (i >= 0 && i < STAGES.length - 1) update = { stage: STAGES[i + 1] };
+      } else if (args.move === "retroceder") {
+        if (p.status === "no_continua") update = { status: "activo", stage: p.prevStage ?? p.stage, reason: null, prevStage: null };
+        else {
+          const i = STAGES.indexOf(p.stage);
+          if (i > 0) update = { stage: STAGES[i - 1] };
+        }
+      } else if (args.move === "no_continua") {
+        update = { status: "no_continua", reason: args.reason ?? "Cancelado", prevStage: p.stage };
+      } else if (args.move === "restaurar") {
+        update = { status: "activo", stage: p.prevStage ?? p.stage, reason: null, prevStage: null };
+      }
+      if (update) updateRow("crmProspects", args.id, update);
+      return ok;
+    },
+    deleteProspect: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      deleteRow("crmProspects", args.id);
+      return ok;
+    },
+    enrollProspect: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const p = findRow("crmProspects", args.id);
+      if (!p) throw new Error("Prospecto no encontrado.");
+      if (p.status !== "activo" || p.stage !== "Inscrito") {
+        throw new Error("Solo un prospecto en la etapa «Inscrito» puede pasar a Estudiantes.");
+      }
+      const level = ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(args.grade) ? "Inicial" : "Primaria";
+      const inserted = insertRow("students", {
+        firstNames: args.firstNames, lastNames: args.lastNames, sex: args.sex, level,
+        grade: args.grade, section: args.section, tanda: args.tanda, type: "Nuevo",
+        entryDate: args.entryDate, missing: "[]", status: "activo", isExample: 0, createdAt: nowMs(),
+      });
+      writeHistory([{
+        studentName: `${args.firstNames} ${args.lastNames}`, action: "Inscrito",
+        fromGroup: null, toGroup: groupLabel({ grade: args.grade, section: args.section, tanda: args.tanda }),
+        roleName: info.role, date: args.entryDate,
+      }]);
+      deleteRow("crmProspects", args.id);
+      return { studentId: inserted.id };
+    },
+
+    // ---------- Materiales ----------
+    saveStudentMaterials: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      if (info.role === "Maestra") {
+        const own = new Set(ownStudentIds(info.user.id));
+        if (!own.has(args.studentId)) throw new Error("Solo puedes editar materiales de tus estudiantes.");
+      }
+      const values = {
+        situation: args.situation,
+        items: JSON.stringify(args.situation === "trajo" ? args.items : []),
+        date: args.date ?? null,
+        amount: args.situation === "pago" ? (args.amount ?? null) : null,
+      };
+      const existing = DB.tables.studentMaterials.find((m) => m.studentId === args.studentId);
+      if (existing) { Object.assign(existing, values); existing.updatedAt = nowMs(); markDirty("studentMaterials", args.studentId); }
+      else insertRow("studentMaterials", { studentId: args.studentId, ...values });
+      return ok;
+    },
+
+    // ---------- Roles y personal ----------
+    addStaffTeacher: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const groups = [];
+      for (const g of args.grades) for (const td of args.tandas) groups.push(`${g}|${td}`);
+      const row = insertRow("teachers", {
+        name: args.name, kind: "aula", subjects: JSON.stringify(args.subjects), grades: JSON.stringify(args.grades),
+        tandas: JSON.stringify(args.tandas), sections: JSON.stringify(args.sections.length ? args.sections : ["A"]),
+        groupsList: JSON.stringify(groups), room: null, userId: null, isExample: 0,
+      });
+      return { id: row.id };
+    },
+    addStaffMember: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      if (DB.tables.staffMembers.some((m) => normPersonName(m.name) === normPersonName(args.name))) {
+        throw new Error("Esa persona ya está en la lista del personal.");
+      }
+      if (DB.tables.users.some((u) => normPersonName(u.name) === normPersonName(args.name))) {
+        throw new Error("Esa persona ya tiene su cuenta registrada.");
+      }
+      const row = insertRow("staffMembers", { name: args.name, role: args.role, userId: null, createdAt: nowMs() });
+      return { id: row.id };
+    },
+    updateStaffMember: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      if (DB.tables.staffMembers.some((m) => m.id !== args.id && normPersonName(m.name) === normPersonName(args.name))) {
+        throw new Error("Ya hay otra persona del personal con ese nombre.");
+      }
+      updateRow("staffMembers", args.id, { name: args.name, role: args.role });
+      return ok;
+    },
+    deleteStaffMember: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      deleteRow("staffMembers", args.id);
+      return ok;
+    },
+    dismissLoginAlert: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const acct = DB.tables.users.find((u) => u.username === String(args.username).toLowerCase());
+      if (acct && acct.status === "activa") {
+        throw new Error("Ese aviso es de una cuenta activa: se limpia solo cuando la persona logre entrar o reciba una contraseña provisional.");
+      }
+      clearFailedLogin(args.username);
+      return ok;
+    },
+
+    // ---------- Respaldo (solo administradora, SIN contraseñas) ----------
+    exportBackup: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const tables = {};
+      const put = (name, rows) => { tables[name] = rows.map((r) => { const { updatedAt, ...rest } = r; void updatedAt; return rest; }); };
+      put("users", DB.tables.users.map((u) => {
+        const { passwordHash, salt, uid, ...rest } = u;
+        void passwordHash; void salt; void uid;
+        return rest;
+      }));
+      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"]) {
+        put(t, DB.tables[t]);
+      }
+      return { version: 1, exportedAt: nowMs(), tables };
+    },
+    restoreBackup: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const userRows = args.tables["users"];
+      if (userRows) {
+        const hasAdmin = userRows.some((r) => {
+          try {
+            const roles = JSON.parse(typeof r["roles"] === "string" ? r["roles"] : "[]");
+            return Array.isArray(roles) && roles.includes("Administradora");
+          } catch { return false; }
+        });
+        if (!hasAdmin) throw new Error("Ese respaldo no trae ninguna cuenta de Administradora; no se restauró nada.");
+      }
+      let restored = 0;
+      if (userRows) {
+        // Las cuentas se fusionan SIN tocar contraseñas (el respaldo no las
+        // trae): cada cuenta conserva la clave que ya tenga en este equipo;
+        // una cuenta que solo exista en el respaldo entra con una clave
+        // inutilizable y cambio obligatorio, para ponerle una provisional.
+        for (const row of userRows) {
+          const { passwordHash, salt, uid, ...safe } = row;
+          void passwordHash; void salt; void uid;
+          const match = (typeof safe["id"] === "number" ? findRow("users", safe["id"]) : null)
+            ?? (typeof safe["username"] === "string" ? DB.tables.users.find((u) => u.username === safe["username"]) : null);
+          if (match) {
+            const { id, ...fields } = safe;
+            void id;
+            Object.assign(match, fields); match.updatedAt = nowMs(); markDirty("users", match.id);
+          } else if (cloud.mode !== "cloud") {
+            const freshSalt = newSalt();
+            const unusable = await hashPassword(crypto.randomUUID(), freshSalt);
+            insertRow("users", { ...safe, passwordHash: unusable, salt: freshSalt, mustChangePassword: 1 });
+          }
+          restored += 1;
+        }
+      }
+      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
+      for (const name of known) {
+        const rows = args.tables[name];
+        if (!rows) continue;
+        if (name === "studentMaterials") {
+          DB.tables.studentMaterials = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
+          dirty.add("studentMaterials:all");
+        } else if (name === "calendarCategories") {
+          DB.tables.calendarCategories = rows.map((r) => ({ name: r.name, updatedAt: nowMs() }));
+          dirty.add("calendarCategories:all");
+        } else if (name === "settings") {
+          DB.tables.settings = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
+          dirty.add("settings:general");
+        } else if (name === "failedLogins") {
+          DB.tables.failedLogins = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
+        } else {
+          for (const r of [...DB.tables[name]]) deleteRow(name, r.id);
+          DB.tables[name] = [];
+          for (const r of rows) insertRow(name, { ...r, updatedAt: nowMs() });
+        }
+        restored += rows.length;
+      }
+      if (restored === 0) throw new Error("Ese archivo no trae datos del colegio para restaurar.");
+      scheduleSave(); schedulePush();
+      return ok;
+    },
+  };
+
+  // ------------------------------------------------------------------ capa Firebase (modo nube)
+  // Sin credenciales en firebase-config.js → modo local (todo en el equipo).
+  // Con credenciales → Firebase Auth guarda las contraseñas y Firestore
+  // sincroniza los datos con Last-Write-Wins. El SDK se carga desde el CDN
+  // oficial de Firebase (gratis); si no hay red al abrir, la app trabaja en
+  // local y la nube entra en la próxima apertura con conexión.
+  const cloud = {
+    mode: "local",
+    fb: null, auth: null, fs: null,
+    sessionUid: null,       // uid de Firebase Auth de la sesión del equipo
+    sessionActiva: false,   // la cuenta está aprobada (puede sincronizar)
+    unsubs: [],
+    pushing: false,
+    pushTimer: null,
+    ready: null,
+  };
+  function cloudConfigured() {
+    const c = window.MGE_FIREBASE_CONFIG;
+    return !!(c && typeof c.apiKey === "string" && c.apiKey.trim() !== "" && typeof c.projectId === "string" && c.projectId.trim() !== "");
+  }
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src; s.onload = () => resolve(); s.onerror = () => reject(new Error("cdn"));
+      document.head.appendChild(s);
+    });
+  }
+  async function initCloud() {
+    if (!cloudConfigured()) { cloud.mode = "local"; return; }
+    try {
+      const v = "10.12.5";
+      await loadScript(`https://www.gstatic.com/firebasejs/${v}/firebase-app-compat.js`);
+      await loadScript(`https://www.gstatic.com/firebasejs/${v}/firebase-auth-compat.js`);
+      await loadScript(`https://www.gstatic.com/firebasejs/${v}/firebase-firestore-compat.js`);
+      const fb = window.firebase;
+      if (!fb) throw new Error("sin sdk");
+      fb.initializeApp(window.MGE_FIREBASE_CONFIG);
+      cloud.fb = fb;
+      cloud.auth = fb.auth();
+      cloud.fs = fb.firestore();
+      try { await cloud.fs.enablePersistence({ synchronizeTabs: true }); } catch { /* otra pestaña o no soportado */ }
+      cloud.mode = "cloud";
+    } catch {
+      cloud.mode = "local"; // sin red para el SDK: respaldo local, como estaba diseñado
+    }
+  }
+  cloud.ready = initCloud();
+  const emailFor = (username) => `${username}@${(window.MGE_FIREBASE_CONFIG?.authDomain || "mge.local")}`;
+
+  // ----- perfiles (colección «usuarios») ↔ espejo local de cuentas -----
+  function profileToLocalUser(uid, data) {
+    let row = DB.tables.users.find((u) => u.uid === uid);
+    const fields = {
+      uid, username: data.username, name: data.nombre,
+      roles: JSON.stringify(data.roles ?? []),
+      status: data.estado ?? "pendiente",
+      teacherPick: data.teacherPick ?? null,
+      mustChangePassword: data.mustChangePassword ? 1 : 0,
+      createdAt: data.createdAt ?? nowMs(),
+      passwordHash: row?.passwordHash ?? "", salt: row?.salt ?? "",
+    };
+    if (row) { Object.assign(row, fields); row.updatedAt = data.updatedAt ?? row.updatedAt ?? nowMs(); }
+    else { row = insertRow("users", { ...fields, updatedAt: data.updatedAt ?? nowMs() }); dirty.delete(`users:${row.id}`); }
+    scheduleSave();
+    return row;
+  }
+  async function fetchProfile(uid) {
+    const snap = await cloud.fs.collection("usuarios").doc(uid).get();
+    if (!snap.exists) return null;
+    return { uid, data: snap.data() };
+  }
+  async function writeProfile(uid, fields) {
+    await cloud.fs.collection("usuarios").doc(uid).set(fields, { merge: true });
+  }
+  async function listProfiles() {
+    const snap = await cloud.fs.collection("usuarios").get();
+    return snap.docs.map((d) => ({ uid: d.id, data: d.data() }));
+  }
+  cloud.syncTeacherProfileGrupos = async (teacherId) => {
+    if (cloud.mode !== "cloud" || !cloud.sessionActiva) return;
+    const t = findRow("teachers", teacherId);
+    if (!t?.userId) return;
+    const user = findRow("users", t.userId);
+    if (!user?.uid) return;
+    try { await writeProfile(user.uid, { grupos: gruposForProfile(t), updatedAt: nowMs() }); } catch { /* la nube se reintenta luego */ }
+  };
+  // Alertas de intentos fallidos en la nube (colección «alertas»): la
+  // administradora las ve aunque el intento haya sido en otro equipo.
+  cloud.recordAlert = async (username, accountExists) => {
+    try {
+      const ref = cloud.fs.collection("alertas").doc(String(username).toLowerCase());
+      const snap = await ref.get();
+      const prev = snap.exists ? snap.data() : null;
+      await ref.set({
+        username: String(username).toLowerCase(), accountExists: !!accountExists,
+        attempts: (prev?.attempts ?? 0) + 1, lastAt: nowMs(), updatedAt: nowMs(),
+      }, { merge: true });
+    } catch { /* sin permiso o sin red: queda el registro local */ }
+  };
+  cloud.clearAlert = async (username) => {
+    try { await cloud.fs.collection("alertas").doc(String(username).toLowerCase()).delete(); } catch { /* noop */ }
+  };
+  async function pullAlerts() {
+    try {
+      const snap = await cloud.fs.collection("alertas").get();
+      const seen = new Set();
+      for (const d of snap.docs) {
+        const data = d.data();
+        seen.add(d.id);
+        const local = DB.tables.failedLogins.find((f) => f.username === d.id);
+        if (!local) DB.tables.failedLogins.push({ username: d.id, accountExists: data.accountExists ? 1 : 0, attempts: data.attempts ?? 1, lastAt: data.lastAt ?? nowMs(), updatedAt: data.updatedAt ?? nowMs() });
+        else if ((data.updatedAt ?? 0) > (local.updatedAt ?? 0)) Object.assign(local, { accountExists: data.accountExists ? 1 : 0, attempts: data.attempts ?? local.attempts, lastAt: data.lastAt ?? local.lastAt, updatedAt: data.updatedAt });
+      }
+      DB.tables.failedLogins = DB.tables.failedLogins.filter((f) => seen.has(f.username) || (f.updatedAt ?? 0) > 0);
+      scheduleSave();
+    } catch { /* la administradora no tiene permiso o no hay red */ }
+  }
+
+  // ----- mapeo de tablas ↔ colecciones de Firestore -----
+  function studentGrupoKey(studentId) {
+    const s = findRow("students", studentId);
+    return s ? grupoKeyOf(s) : "";
+  }
+  const CLOUD_MAP = [
+    { table: "teachers", col: "maestras", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "students", col: "estudiantes", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "attendance", col: "asistencia", docId: (r) => `${r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "monthStatus", col: "cobros", docId: (r) => `${r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "payments", col: "pagos", docId: (r) => `p${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
+    { table: "moraPayments", col: "pagos", docId: (r) => `m${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
+    { table: "achievements", col: "logros", docId: (r) => String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "scheduleEntries", col: "horarios", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "calendarEvents", col: "calendario", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "crmProspects", col: "prospectos", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "studentMaterials", col: "materiales", docId: (r) => String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "historyLog", col: "historial", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "importRows", col: "importaciones", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "teacherEnrollments", col: "matriculas", docId: (r) => `${r.teacherName}__${r.tanda}`, keyOf: (r) => `${r.teacherName}|${r.tanda}`, findBy: (rows, d) => rows.find((r) => r.teacherName === d.teacherName && r.tanda === d.tanda), fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "staffMembers", col: "personal", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+  ];
+  function stripLocal(r) {
+    const { updatedAt, ...rest } = r;
+    void updatedAt;
+    return rest;
+  }
+  function mapFor(table) { return CLOUD_MAP.find((m) => m.table === table) ?? null; }
+
+  // Fusiona un documento de la nube en la tabla local: gana el updatedAt mayor.
+  function mergeRemoteDoc(map, docId, data) {
+    const rows = DB.tables[map.table];
+    const { grupoKey, tipo, _deleted, ...fields } = data;
+    void grupoKey; void tipo;
+    const remoteUpdated = typeof data.updatedAt === "number" ? data.updatedAt : 0;
+    let local = null;
+    if (map.findBy) local = map.findBy(rows, fields) ?? null;
+    else if (map.table === "payments") local = rows.find((r) => `p${r.id}` === docId) ?? null;
+    else if (map.table === "moraPayments") local = rows.find((r) => `m${r.id}` === docId) ?? null;
+    else local = rows.find((r) => String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    if (_deleted) {
+      if (local && (local.updatedAt ?? 0) <= remoteUpdated) {
+        const i = rows.indexOf(local);
+        if (i !== -1) rows.splice(i, 1);
+        scheduleSave();
+        return true;
+      }
+      return false;
+    }
+    if (local) {
+      if (remoteUpdated > (local.updatedAt ?? 0)) {
+        const keepId = local.id;
+        Object.assign(local, fields, { updatedAt: remoteUpdated });
+        if (keepId != null) local.id = keepId;
+        scheduleSave();
+        return true;
+      }
+      return false;
+    }
+    const row = { ...fields, updatedAt: remoteUpdated };
+    if (map.findBy || map.table === "studentMaterials" || map.table === "teacherEnrollments" || map.table === "attendance" || map.table === "monthStatus") {
+      row.id = nextId(map.table);
+      if (fields.id != null && map.table !== "studentMaterials") row.id = fields.id;
+    }
+    rows.push(row);
+    if (typeof row.id === "number") DB.seq[map.table] = Math.max(DB.seq[map.table] ?? 0, row.id);
+    scheduleSave();
+    return true;
+  }
+  function notifyUiRefresh() {
+    try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
+  }
+  async function pullCollection(map, myGroups) {
+    if (cloud.mode !== "cloud" || !cloud.fs) return;
+    let q = cloud.fs.collection(map.col);
+    if (myGroups && ["estudiantes", "asistencia", "materiales", "logros"].includes(map.col)) {
+      if (myGroups.length === 0) return;
+      q = q.where("grupoKey", "in", myGroups.slice(0, 30));
+    }
+    const snap = await q.get();
+    let changed = false;
+    for (const d of snap.docs) if (mergeRemoteDoc(map, d.id, d.data())) changed = true;
+    if (changed) notifyUiRefresh();
+  }
+  async function pullAll(role, teacherRec) {
+    if (cloud.mode !== "cloud") return;
+    const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
+    const jobs = [];
+    for (const map of CLOUD_MAP) {
+      if (role === "Coordinadora" && ["estudiantes", "asistencia", "cobros", "pagos", "materiales", "importaciones"].includes(map.col)) {
+        if (map.col === "estudiantes") jobs.push(pullCollection(map, null).catch(() => {}));
+        continue;
+      }
+      if (role === "Maestra" && ["cobros", "pagos", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
+      if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
+      jobs.push(pullCollection(map, myGroups).catch(() => {}));
+    }
+    // Ajustes y categorías (documentos únicos).
+    try {
+      const aj = await cloud.fs.collection("ajustes").doc("general").get();
+      if (aj.exists) {
+        const data = aj.data();
+        if ((data.updatedAt ?? 0) > (getSettingsMap()["__cloud_updated"] ? Number(getSettingsMap()["__cloud_updated"]) : 0)) {
+          for (const [k, v] of Object.entries(data.values ?? {})) {
+            const row = DB.tables.settings.find((r) => r.key === k);
+            if (row) row.value = String(v); else DB.tables.settings.push({ key: k, value: String(v), updatedAt: data.updatedAt ?? nowMs() });
+          }
+          scheduleSave();
+        }
+      }
+    } catch { /* sin permiso o sin red */ }
+    try {
+      const cat = await cloud.fs.collection("categorias").doc("lista").get();
+      if (cat.exists) {
+        const data = cat.data();
+        const names = Array.isArray(data.names) ? data.names : [];
+        const localNames = DB.tables.calendarCategories.map((c) => c.name);
+        if (JSON.stringify([...names].sort()) !== JSON.stringify([...localNames].sort())) {
+          DB.tables.calendarCategories = names.map((n) => ({ name: n, updatedAt: data.updatedAt ?? nowMs() }));
+          scheduleSave();
+        }
+      }
+    } catch { /* noop */ }
+    if (role === "Administradora" || role === "Directora") {
+      try {
+        const profiles = await listProfiles();
+        for (const p of profiles) profileToLocalUser(p.uid, p.data);
+      } catch { /* noop */ }
+    }
+    if (role === "Administradora") await pullAlerts();
+    await Promise.all(jobs);
+  }
+  function subscribeCloud(role, teacherRec) {
+    for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
+    cloud.unsubs = [];
+    if (cloud.mode !== "cloud" || !cloud.fs) return;
+    const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
+    for (const map of CLOUD_MAP) {
+      if (role === "Maestra" && ["cobros", "pagos", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
+      if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "materiales", "importaciones", "personal"].includes(map.col)) continue;
+      if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
+      let q = cloud.fs.collection(map.col);
+      if (myGroups && ["estudiantes", "asistencia", "materiales", "logros"].includes(map.col)) {
+        if (myGroups.length === 0) continue;
+        q = q.where("grupoKey", "in", myGroups.slice(0, 30));
+      }
+      try {
+        cloud.unsubs.push(q.onSnapshot((snap) => {
+          let changed = false;
+          for (const d of snap.docs) if (mergeRemoteDoc(map, d.id, d.data())) changed = true;
+          if (changed) notifyUiRefresh();
+        }, () => { /* permiso o red: la bajada periódica cubre */ }));
+      } catch { /* noop */ }
+    }
+  }
+  function schedulePush() {
+    if (cloud.mode !== "cloud") return;
+    if (cloud.pushTimer) return;
+    cloud.pushTimer = setTimeout(() => { cloud.pushTimer = null; void pushDirty(); }, 400);
+  }
+  async function pushDirty() {
+    if (cloud.mode !== "cloud" || !cloud.fs || !cloud.sessionActiva || cloud.pushing) return;
+    if (dirty.size === 0) return;
+    cloud.pushing = true;
+    const keys = [...dirty];
+    try {
+      for (const key of keys) {
+        if (key === "settings:general") {
+          const values = getSettingsMap();
+          delete values["__cloud_updated"];
+          const ref = cloud.fs.collection("ajustes").doc("general");
+          const snap = await ref.get().catch(() => null);
+          const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
+          const localUpdated = nowMs();
+          if (remoteUpdated <= localUpdated) await ref.set({ values, updatedAt: localUpdated }, { merge: true });
+          dirty.delete(key);
+          continue;
+        }
+        if (key === "calendarCategories:all") {
+          const ref = cloud.fs.collection("categorias").doc("lista");
+          await ref.set({ names: DB.tables.calendarCategories.map((c) => c.name), updatedAt: nowMs() }, { merge: true }).catch(() => {});
+          dirty.delete(key);
+          continue;
+        }
+        if (key === "studentMaterials:all") {
+          for (const r of DB.tables.studentMaterials) dirty.add(`studentMaterials:${r.studentId}`);
+          dirty.delete(key);
+          continue;
+        }
+        if (key.startsWith("del:")) {
+          const [, table, idStr] = key.split(":");
+          const map = mapFor(table);
+          const tomb = DB.tombstones.find((t) => t.table === table && String(t.id) === idStr);
+          if (map && tomb) {
+            const docId = tomb.docId ?? null;
+            if (docId) {
+              const ref = cloud.fs.collection(map.col).doc(docId);
+              const snap = await ref.get().catch(() => null);
+              if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true }).catch(() => {});
+            }
+          }
+          dirty.delete(key);
+          continue;
+        }
+        const [table, idStr] = key.split(":");
+        const map = mapFor(table);
+        if (!map) { dirty.delete(key); continue; }
+        let row = null;
+        if (map.table === "studentMaterials") row = DB.tables.studentMaterials.find((r) => String(r.studentId) === idStr) ?? null;
+        else if (map.findBy && (map.table === "attendance" || map.table === "monthStatus" || map.table === "teacherEnrollments")) {
+          row = DB.tables[table].find((r) => String(map.keyOf(r)) === idStr) ?? null;
+          // markDirty guardó el id numérico; para estas tablas se busca también por id.
+          if (!row) row = findRow(table, Number(idStr));
+        } else row = findRow(table, Number(idStr));
+        if (!row) { dirty.delete(key); continue; }
+        const ref = cloud.fs.collection(map.col).doc(map.docId(row));
+        const snap = await ref.get().catch(() => null);
+        const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
+        if (remoteUpdated > (row.updatedAt ?? 0)) {
+          // La nube tiene algo MÁS NUEVO: el dato viejo de este equipo NO lo pisa.
+          mergeRemoteDoc(map, ref.id, snap.data());
+          dirty.delete(key);
+          continue;
+        }
+        await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() }).catch(() => {});
+        dirty.delete(key);
+      }
+    } finally {
+      cloud.pushing = false;
+      if (dirty.size > 0) schedulePush();
+    }
+  }
+  window.addEventListener("online", () => { schedulePush(); });
+
+  // ------------------------------------------------------------------ cuentas: modo local
+  async function localRegister(args) {
+    ensureSeed();
+    const username = String(args.username).toLowerCase();
+    if (DB.tables.users.some((u) => u.username === username)) throw new Error("Ese usuario ya existe. Elige otro.");
+    const founder = DB.tables.users.length === 0;
+    if (!founder) {
+      const counts = activeRoleCounts();
+      if (roleFull(counts, args.role)) throw new Error(roleFullMessage(args.role));
+    }
+    const salt = newSalt();
+    const hash = await hashPassword(args.password, salt);
+    const finalRole = founder ? "Administradora" : args.role;
+    const user = insertRow("users", {
+      username, passwordHash: hash, salt, name: args.name,
+      roles: JSON.stringify([finalRole]), status: founder ? "activa" : "pendiente",
+      teacherPick: !founder && args.role === "Maestra" && args.teacher ? JSON.stringify(args.teacher) : null,
+      mustChangePassword: 0, createdAt: nowMs(), uid: null,
+    });
+    if (!founder) return { pending: true, session: null };
+    linkStaffMemberByName(user.id, args.name);
+    return { pending: false, session: makeSession(user, finalRole) };
+  }
+  async function localLogin(args) {
+    ensureSeed();
+    const user = DB.tables.users.find((u) => u.username === String(args.username).toLowerCase());
+    if (!user) {
+      recordFailedLogin(String(args.username).trim(), false);
+      throw new Error("Usuario o contraseña incorrectos.");
+    }
+    const hash = await hashPassword(args.password, user.salt);
+    if (hash !== user.passwordHash) {
+      recordFailedLogin(String(args.username).trim(), true);
+      throw new Error("Usuario o contraseña incorrectos.");
+    }
+    if (user.status === "pendiente") {
+      throw new Error("Tu cuenta está pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.");
+    }
+    clearFailedLogin(user.username);
+    const roles = [...new Set(parseArr(user.roles))];
+    if (roles.length === 0) throw new Error("Tu cuenta no tiene rol asignado. Habla con la administradora.");
+    if (roles.length > 1 && !args.role) {
+      return {
+        token: null, needsRoleChoice: true, roles,
+        user: { id: user.id, name: user.name, username: user.username, roles, activeRole: null, mustChangePassword: user.mustChangePassword === 1 },
+      };
+    }
+    if (args.role && !roles.includes(args.role)) {
+      throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
+    }
+    return makeSession(user, args.role ?? roles[0]);
+  }
+
+  // ------------------------------------------------------------------ cuentas: modo nube (Firebase Auth)
+  async function cloudRegister(args) {
+    ensureSeed();
+    const username = String(args.username).toLowerCase();
+    let cred;
+    try {
+      cred = await cloud.auth.createUserWithEmailAndPassword(emailFor(username), args.password);
+    } catch (e) {
+      if (e && e.code === "auth/email-already-in-use") throw new Error("Ese usuario ya existe. Elige otro.");
+      if (e && e.code === "auth/weak-password") throw new Error("La contraseña debe tener al menos 6 caracteres.");
+      throw new Error("No se pudo crear la cuenta. Revisa tu conexión e inténtalo de nuevo.");
+    }
+    const uid = cred.user.uid;
+    // ¿Fundadora? El documento ajustes/fundacion solo existe si ya hubo una
+    // primera cuenta; leerlo ya firmada con la cuenta recién creada.
+    let founder = false;
+    try {
+      const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+      founder = !f.exists;
+    } catch { founder = false; }
+    const base = {
+      nombre: args.name, username, estado: founder ? "activa" : "pendiente",
+      roles: [founder ? "Administradora" : args.role],
+      teacherPick: !founder && args.role === "Maestra" && args.teacher ? JSON.stringify(args.teacher) : null,
+      mustChangePassword: false, grupos: [], createdAt: nowMs(), updatedAt: nowMs(),
+    };
+    try {
+      await cloud.fs.collection("usuarios").doc(uid).set(base);
+    } catch {
+      // Las reglas rechazan autoasignarse Administradora fuera de la
+      // fundación: esa cuenta ya tiene su administradora (tope 1).
+      try { await cred.user.delete(); } catch { /* noop */ }
+      throw new Error(roleFullMessage("Administradora"));
+    }
+    const localUser = profileToLocalUser(uid, base);
+    if (founder) {
+      try { await cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }); } catch { /* noop */ }
+      linkStaffMemberByName(localUser.id, args.name);
+      cloud.sessionUid = uid; cloud.sessionActiva = true;
+      void afterLoginSync(localUser, "Administradora");
+      return { pending: false, session: makeSession(localUser, "Administradora") };
+    }
+    try { await cloud.auth.signOut(); } catch { /* noop */ }
+    return { pending: true, session: null };
+  }
+  async function afterLoginSync(localUser, role) {
+    try {
+      const teacherRec = teacherRecordForUser(localUser.id);
+      await pullAll(role, teacherRec);
+      subscribeCloud(role, teacherRec);
+      await pushDirty();
+    } catch { /* la sincronización se reintenta sola */ }
+  }
+  async function cloudLogin(args) {
+    ensureSeed();
+    const username = String(args.username).trim().toLowerCase();
+    let authErrorCode = null;
+    let cred = null;
+    try {
+      cred = await cloud.auth.signInWithEmailAndPassword(emailFor(username), args.password);
+    } catch (e) { authErrorCode = e?.code ?? null; }
+    if (cred?.user) {
+      const prof = await fetchProfile(cred.user.uid);
+      if (!prof) {
+        try { await cloud.auth.signOut(); } catch { /* noop */ }
+        recordFailedLogin(String(args.username).trim(), false);
+        throw new Error("Usuario o contraseña incorrectos.");
+      }
+      const localUser = profileToLocalUser(cred.user.uid, prof.data);
+      if (prof.data.estado === "pendiente") {
+        try { await cloud.auth.signOut(); } catch { /* noop */ }
+        throw new Error("Tu cuenta está pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.");
+      }
+      clearFailedLogin(username);
+      cloud.sessionUid = cred.user.uid; cloud.sessionActiva = true;
+      const roles = [...new Set(parseArr(localUser.roles))];
+      if (roles.length === 0) throw new Error("Tu cuenta no tiene rol asignado. Habla con la administradora.");
+      if (roles.length > 1 && !args.role) {
+        return {
+          token: null, needsRoleChoice: true, roles,
+          user: { id: localUser.id, name: localUser.name, username: localUser.username, roles, activeRole: null, mustChangePassword: localUser.mustChangePassword === 1 },
+        };
+      }
+      if (args.role && !roles.includes(args.role)) {
+        throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
+      }
+      const role = args.role ?? roles[0];
+      const session = makeSession(localUser, role);
+      void afterLoginSync(localUser, role);
+      return session;
+    }
+    // Respaldo: contraseña provisional o clave de la app (documento
+    // «credenciales»). La sesión entra SOLO en este equipo (sin la sesión de
+    // Firebase Auth de la persona, la nube no se toca hasta restablecerla).
+    try {
+      if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+      const snap = await cloud.fs.collection("credenciales").doc(username).get();
+      if (snap.exists) {
+        const c = snap.data();
+        const provOk = c.provHash && c.provSalt ? (await hashPassword(args.password, c.provSalt)) === c.provHash : false;
+        const appOk = c.hash && c.salt ? (await hashPassword(args.password, c.salt)) === c.hash : false;
+        if (provOk || appOk) {
+          let localUser = DB.tables.users.find((u) => u.username === username) ?? null;
+          if (!localUser && c.uid) {
+            const prof = await fetchProfile(c.uid).catch(() => null);
+            // Sin sesión de la persona no siempre se puede leer su ficha;
+            // si no se puede, se arma la mínima desde credenciales.
+            localUser = prof ? profileToLocalUser(c.uid, prof.data) : null;
+          }
+          if (localUser && localUser.status === "activa") {
+            clearFailedLogin(username);
+            const roles = [...new Set(parseArr(localUser.roles))];
+            if (roles.length > 1 && !args.role) {
+              return {
+                token: null, needsRoleChoice: true, roles,
+                user: { id: localUser.id, name: localUser.name, username: localUser.username, roles, activeRole: null, mustChangePassword: true },
+              };
+            }
+            if (args.role && !roles.includes(args.role)) throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
+            const role = args.role ?? roles[0];
+            const session = makeSession({ ...localUser, mustChangePassword: provOk ? 1 : localUser.mustChangePassword }, role);
+            const sessRow = DB.tables.sessions.find((s) => s.token === session.token);
+            if (sessRow) sessRow.cloudless = 1;
+            return session;
+          }
+        }
+      }
+    } catch { /* se cae al error genérico */ }
+    recordFailedLogin(String(args.username).trim(), authErrorCode === "auth/wrong-password" || authErrorCode === "auth/invalid-credential");
+    throw new Error("Usuario o contraseña incorrectos.");
+  }
+
+  // ------------------------------------------------------------------ acciones de cuentas (despacho)
+  Object.assign(Actions, {
+    register: async (args) => {
+      await cloud.ready;
+      return cloud.mode === "cloud" ? cloudRegister(args) : localRegister(args);
+    },
+    registrationInfo: async () => {
+      ensureSeed();
+      if (cloud.mode === "cloud") {
+        let has = true;
+        try {
+          if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+          const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+          has = f.exists;
+        } catch { has = DB.tables.users.length > 0; }
+        // Los topes se verifican al aprobar (Firestore no deja contar
+        // cuentas a quien se registra); la lista de llenos va vacía aquí.
+        return { hasAccounts: has, fullRoles: [] };
+      }
+      const counts = activeRoleCounts();
+      return { hasAccounts: DB.tables.users.length > 0, fullRoles: ROLES.filter((r) => roleFull(counts, r)) };
+    },
+    login: async (args) => {
+      await cloud.ready;
+      return cloud.mode === "cloud" ? cloudLogin(args) : localLogin(args);
+    },
+    sessionInfo: async (args) => {
+      const info = requireSession(args.token);
+      return {
+        user: {
+          id: info.user.id, name: info.user.name, username: info.user.username,
+          roles: parseArr(info.user.roles), activeRole: info.role,
+          mustChangePassword: info.user.mustChangePassword === 1,
+        },
+      };
+    },
+    switchRole: async (args) => {
+      const info = requireSession(args.token);
+      if (!parseArr(info.user.roles).includes(args.role)) throw new Error("No tienes ese rol asignado.");
+      info.sess.activeRole = args.role;
+      scheduleSave();
+      if (cloud.mode === "cloud" && cloud.sessionActiva) void afterLoginSync(info.user, args.role);
+      return ok;
+    },
+    logout: async (args) => {
+      const sess = DB.tables.sessions.find((s) => s.token === args.token);
+      if (sess) deleteRow("sessions", sess.id);
+      if (cloud.mode === "cloud") {
+        cloud.sessionUid = null; cloud.sessionActiva = false;
+        for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
+        cloud.unsubs = [];
+        try { await cloud.auth.signOut(); } catch { /* noop */ }
+      }
+      return ok;
+    },
+    changePassword: async (args) => {
+      const info = requireSession(args.token);
+      if (cloud.mode === "cloud") {
+        if (info.sess.cloudless) {
+          // Sesión con provisional o clave de la app: la clave nueva queda
+          // como clave de la app en «credenciales» (la de Firebase Auth la
+          // restablece la administradora desde la consola si hace falta).
+          const salt = newSalt();
+          const hash = await hashPassword(args.newPassword, salt);
+          await cloud.fs.collection("credenciales").doc(info.user.username).set({
+            hash, salt, provHash: null, provSalt: null,
+            mustChange: false, credentialMode: "app", updatedAt: nowMs(),
+          }, { merge: true });
+          updateRow("users", info.user.id, { mustChangePassword: 0 });
+          return ok;
+        }
+        const cu = cloud.auth.currentUser;
+        if (!cu) throw new Error("Vuelve a entrar e inténtalo de nuevo.");
+        try {
+          await cu.updatePassword(args.newPassword);
+        } catch {
+          throw new Error("Por seguridad, vuelve a entrar con tu contraseña actual y cambia la contraseña enseguida.");
+        }
+        try { await cloud.fs.collection("credenciales").doc(info.user.username).delete(); } catch { /* noop */ }
+        if (info.user.uid) { try { await writeProfile(info.user.uid, { mustChangePassword: false, updatedAt: nowMs() }); } catch { /* noop */ } }
+        updateRow("users", info.user.id, { mustChangePassword: 0 });
+        return ok;
+      }
+      const salt = newSalt();
+      const hash = await hashPassword(args.newPassword, salt);
+      updateRow("users", info.user.id, { passwordHash: hash, salt, mustChangePassword: 0 });
+      return ok;
+    },
+    changeMyPassword: async (args) => {
+      const info = requireSession(args.token);
+      if (cloud.mode === "cloud") {
+        if (info.sess.cloudless) {
+          const snap = await cloud.fs.collection("credenciales").doc(info.user.username).get();
+          const c = snap.exists ? snap.data() : null;
+          const okCurrent = c?.hash && c?.salt ? (await hashPassword(args.currentPassword, c.salt)) === c.hash : false;
+          if (!okCurrent) throw new Error("Tu contraseña actual no es correcta.");
+          const salt = newSalt();
+          const hash = await hashPassword(args.newPassword, salt);
+          await cloud.fs.collection("credenciales").doc(info.user.username).set({ hash, salt, updatedAt: nowMs() }, { merge: true });
+          return ok;
+        }
+        const cu = cloud.auth.currentUser;
+        if (!cu) throw new Error("Vuelve a entrar e inténtalo de nuevo.");
+        try {
+          await cloud.auth.signInWithEmailAndPassword(emailFor(info.user.username), args.currentPassword);
+        } catch { throw new Error("Tu contraseña actual no es correcta."); }
+        try {
+          await cu.updatePassword(args.newPassword);
+        } catch {
+          throw new Error("Por seguridad, vuelve a entrar con tu contraseña actual y cambia la contraseña enseguida.");
+        }
+        if (info.user.uid) { try { await writeProfile(info.user.uid, { mustChangePassword: false, updatedAt: nowMs() }); } catch { /* noop */ } }
+        updateRow("users", info.user.id, { mustChangePassword: 0 });
+        return ok;
+      }
+      const currentHash = await hashPassword(args.currentPassword, info.user.salt);
+      if (currentHash !== info.user.passwordHash) throw new Error("Tu contraseña actual no es correcta.");
+      const salt = newSalt();
+      const hash = await hashPassword(args.newPassword, salt);
+      updateRow("users", info.user.id, { passwordHash: hash, salt, mustChangePassword: 0 });
+      return ok;
+    },
+    approveRegistration: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa solicitud ya no existe.");
+      if (target.status !== "pendiente") throw new Error("Esa cuenta ya no está pendiente de aprobación.");
+      const counts = activeRoleCounts();
+      if (roleFull(counts, args.role)) throw new Error(roleFullMessage(args.role));
+      const tp = parseTeacherPick(target.teacherPick);
+      updateRow("users", args.userId, { roles: JSON.stringify([args.role]), status: "activa", teacherPick: null });
+      linkStaffMemberByName(target.id, target.name);
+      let teacherId = null;
+      if (args.role === "Maestra") teacherId = attachTeacherRecord(target, tp);
+      if (cloud.mode === "cloud" && target.uid) {
+        const teacherRec = teacherId ? findRow("teachers", teacherId) : teacherRecordForUser(target.id);
+        await writeProfile(target.uid, {
+          estado: "activa", roles: [args.role], teacherPick: null,
+          grupos: args.role === "Maestra" ? gruposForProfile(teacherRec) : [],
+          updatedAt: nowMs(),
+        });
+      }
+      return ok;
+    },
+    rejectRegistration: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa solicitud ya no existe.");
+      if (target.status !== "pendiente") throw new Error("Solo se puede rechazar una cuenta pendiente de aprobación.");
+      if (cloud.mode === "cloud" && target.uid) {
+        await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        try { await cloud.fs.collection("credenciales").doc(target.username).delete(); } catch { /* noop */ }
+      }
+      for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
+      deleteRow("users", args.userId);
+      return ok;
+    },
+    updateUserRoles: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      if (args.userId === info.user.id && !args.roles.includes("Administradora")) {
+        throw new Error("No puedes quitarte tu propio rol de Administradora.");
+      }
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa cuenta ya no existe.");
+      const roles = [...new Set(args.roles)];
+      if (target.status === "activa") {
+        const counts = activeRoleCounts();
+        const current = parseArr(target.roles);
+        for (const r of roles) {
+          if (!current.includes(r) && roleFull(counts, r)) throw new Error(roleFullMessage(r));
+        }
+      }
+      updateRow("users", args.userId, { roles: JSON.stringify(roles) });
+      const linked = teacherRecordForUser(args.userId);
+      let teacherRec = linked;
+      if (roles.includes("Maestra") && !linked) {
+        const match = DB.tables.teachers.find((t) => t.userId == null && normPersonName(t.name) === normPersonName(target.name));
+        if (match) { updateRow("teachers", match.id, { userId: args.userId }); teacherRec = match; }
+        else {
+          teacherRec = insertRow("teachers", {
+            name: target.name.startsWith("Profe") ? target.name : `Profe ${target.name}`,
+            kind: "aula", subjects: "[]", grades: "[]", tandas: "[]", sections: JSON.stringify(["A"]),
+            groupsList: "[]", room: null, userId: args.userId, isExample: 0,
+          });
+        }
+      } else if (!roles.includes("Maestra") && linked) {
+        updateRow("teachers", linked.id, { userId: null });
+        teacherRec = null;
+      }
+      if (cloud.mode === "cloud" && target.uid) {
+        await writeProfile(target.uid, { roles, grupos: roles.includes("Maestra") ? gruposForProfile(teacherRec) : [], updatedAt: nowMs() });
+      }
+      return ok;
+    },
+    setProvisionalPassword: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const target = findRow("users", args.userId);
+      if (cloud.mode === "cloud") {
+        if (!target?.uid) throw new Error("Esa cuenta ya no existe.");
+        const salt = newSalt();
+        const provHash = await hashPassword(args.newPassword, salt);
+        await cloud.fs.collection("credenciales").doc(target.username).set({
+          uid: target.uid, provHash, provSalt: salt, mustChange: true, updatedAt: nowMs(),
+        }, { merge: true });
+        await writeProfile(target.uid, { mustChangePassword: true, updatedAt: nowMs() });
+        updateRow("users", args.userId, { mustChangePassword: 1 });
+      } else {
+        const salt = newSalt();
+        const hash = await hashPassword(args.newPassword, salt);
+        updateRow("users", args.userId, { passwordHash: hash, salt, mustChangePassword: 1 });
+      }
+      for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
+      if (target) clearFailedLogin(target.username);
+      return ok;
+    },
+    deleteUser: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      if (args.userId === info.user.id) throw new Error("No puedes eliminar tu propia cuenta.");
+      const target = findRow("users", args.userId);
+      if (cloud.mode === "cloud" && target?.uid) {
+        await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        try { await cloud.fs.collection("credenciales").doc(target.username).delete(); } catch { /* noop */ }
+      }
+      for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
+      const t = teacherRecordForUser(args.userId);
+      if (t) updateRow("teachers", t.id, { userId: null });
+      for (const m of DB.tables.staffMembers) if (m.userId === args.userId) updateRow("staffMembers", m.id, { userId: null });
+      deleteRow("users", args.userId);
+      return ok;
+    },
+  });
+
+  // ------------------------------------------------------------------ interceptor de acciones
+  // La app pide sus datos con POST a «./actions» {action, args}: en la copia
+  // desplegable esa dirección no existe en ningún servidor — la responde
+  // este motor en el propio equipo. Todo lo demás pasa tal cual.
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input : (input?.url ?? "");
+    let isActions = false;
+    try {
+      const u = new URL(url, window.location.href);
+      isActions = u.pathname.endsWith("/actions") || u.pathname === "actions";
+    } catch { isActions = false; }
+    if (!isActions || (init?.method ?? "GET").toUpperCase() !== "POST") {
+      return nativeFetch(input, init);
+    }
+    await dbReady;
+    await cloud.ready;
+    let body = {};
+    try { body = JSON.parse(init.body ?? "{}"); } catch { body = {}; }
+    const action = body.action;
+    const args = body.args ?? {};
+    const handler = Actions[action];
+    try {
+      if (!handler) throw new Error(`Acción no disponible en la copia instalada: ${action}`);
+      const data = await handler(args);
+      scheduleSave();
+      return new Response(JSON.stringify({ data }), { status: 200, headers: { "Content-Type": "application/json" } });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "Algo salió mal. Inténtalo de nuevo.";
+      return new Response(JSON.stringify({ error: message }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+  };
+})();
