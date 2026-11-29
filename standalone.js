@@ -28,6 +28,16 @@
 //     queda en el equipo la huella de la contraseña, para seguir entrando
 //     AQUÍ sin conexión; al volver la conexión se resincroniza todo.
 //
+//   · REGENERADO con la pasada de eficiencia A1–C2 (2026-11-29): espejo
+//     fiel del servidor nuevo — Calificaciones (B3, colección
+//     «calificaciones»), freno de intentos B4 (5 fallos → 15 minutos, con
+//     desbloqueo de la administradora), año escolar configurable B6 (la
+//     configuración viaja en su propio documento «ajustes/anoEscolar»,
+//     el único que Directora y Coordinadora también escriben), teléfono
+//     del tutor C2, bloques «Hora Libre / No disponible» y semilla de
+//     horarios SIN conflictos falsos de A10 (titular única por grado en
+//     los bloques + reparación única schedule_conflicts_repair_v1).
+//
 // La app de Muse NO usa este archivo: su funcionamiento queda intacto.
 // ============================================================================
 (function () {
@@ -54,6 +64,41 @@
     const start = m >= 9 ? y : y - 1;
     return `${start}-${start + 1}`;
   }
+  // Configuración del año escolar (B6), guardada como JSON en settings
+  // (`school_year_config`). Sin configuración registrada, todo sigue con
+  // la regla de siempre y el cierre interno es el oficial de 4 periodos.
+  function parseSchoolYearConfig(settingsMap) {
+    const fallback = { startDate: null, primariaCloses: [], inicialCloses: [], internalPeriods: 4, internalCloses: [] };
+    const raw = settingsMap["school_year_config"];
+    if (!raw) return fallback;
+    try {
+      const v = JSON.parse(raw);
+      const dates = (x) => (Array.isArray(x) ? x.filter((s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s)) : []);
+      return {
+        startDate: typeof v.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v.startDate) ? v.startDate : null,
+        primariaCloses: dates(v.primariaCloses).slice(0, 4),
+        inicialCloses: dates(v.inicialCloses).slice(0, 3),
+        internalPeriods: v.internalPeriods === 3 ? 3 : 4,
+        internalCloses: dates(v.internalCloses).slice(0, 3),
+      };
+    } catch { return fallback; }
+  }
+  // Freno B4: tras 5 intentos fallidos seguidos, ese usuario queda
+  // bloqueado 15 minutos en este equipo (nunca permanente). Devuelve los
+  // minutos que faltan, o 0 si no hay bloqueo vigente.
+  function loginLockMinutes(username) {
+    const lock = DB.tables.failedLogins.find((f) => f.username === String(username).trim().toLowerCase());
+    if (lock && lock.attempts >= 5 && nowMs() - lock.lastAt < 15 * 60 * 1000) {
+      return Math.max(1, Math.ceil((15 * 60 * 1000 - (nowMs() - lock.lastAt)) / 60000));
+    }
+    return 0;
+  }
+  function assertNotLocked(username) {
+    const mins = loginLockMinutes(username);
+    if (mins > 0) {
+      throw new Error(`Demasiados intentos fallidos: este usuario está bloqueado por ${mins} minuto(s) más. La administradora puede desbloquearlo antes desde «Roles y personal».`);
+    }
+  }
   function groupLabel(s) { return `${s.grade} ${s.section} · ${s.tanda}`; }
   function grupoKeyOf(s) { return `${s.grade}|${s.section}|${s.tanda}`; }
   function parseGroupLabel(label) {
@@ -78,7 +123,7 @@
   // Tablas (mismas filas que el servidor). Cada fila lleva `updatedAt` (ms):
   // es la marca de la regla «el cambio más reciente gana» al sincronizar.
   const TABLES = ["users", "sessions", "teachers", "students", "attendance", "monthStatus",
-    "payments", "moraPayments", "achievements", "scheduleEntries", "calendarEvents",
+    "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents",
     "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows",
     "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
   let DB = null; // { tables: {name: [rows]}, seq: {name: n}, tombstones: [{table,id,updatedAt}] }
@@ -267,6 +312,21 @@
     for (const t of TEACHER_SEED) if (t.kind === "aula" && t.groups.includes(key)) return t.name;
     return "Profe Dariana";
   }
+  // Titular ÚNICA de cada grado para los BLOQUES del horario (A10): en
+  // Maestros, Dariana y Jennifer comparten Pre-Kínder y Kínder (dato real
+  // dictado por la dueña, NO se toca), pero un bloque concreto solo puede
+  // tener UNA maestra: el horario reparte los dos grados entre las dos
+  // titulares asignadas; Maestros conserva a ambas en ambos.
+  const BLOCK_TITULAR = { "Pre-Kínder": "Profe Dariana", "Kínder": "Profe Jennifer" };
+  function blockTitular(grade, tanda) {
+    return BLOCK_TITULAR[grade] ?? teacherForGroup(grade, tanda);
+  }
+  // Asignatura → especialista que la imparte (una a la vez, por separado).
+  function specialistOf(subject) {
+    if (subject === "Educación Física" || subject === "Inglés") return "Profe Yocaira";
+    if (subject === "Formación Humana") return "Profe Sor Iris";
+    return null;
+  }
   function ensureSeed() {
     const settingsMap = getSettingsMap();
     const setIfAbsent = (k, v) => { if (!(k in settingsMap)) setSetting(k, v); };
@@ -350,6 +410,63 @@
       }
       setSetting("teachers_real_v1", "1");
     }
+    // Reparación única de conflictos FALSOS de nacimiento (A10): la
+    // semilla anterior dejaba a la misma titular en dos grados a la vez
+    // (Dariana en Pre-Kínder Y en Kínder) y a las especialistas en dos
+    // grupos a la misma hora. SOLO reacomoda los BLOQUES guardados del
+    // horario: las fichas de Maestros no se tocan, y la detección de
+    // conflictos tampoco. Corre una sola vez (bandera en settings).
+    if (!("schedule_conflicts_repair_v1" in settingsMap)) {
+      const all = DB.tables.scheduleEntries;
+      const cur = new Map(all.map((e) => [e.id, { subject: e.subject, teacherName: e.teacherName }]));
+      // 1) Titular única por grado en los bloques.
+      for (const e of all) {
+        if (specialistOf(e.subject)) continue;
+        if (e.grade === "Kínder" && e.teacherName === "Profe Dariana") {
+          cur.set(e.id, { subject: e.subject, teacherName: "Profe Jennifer" });
+        } else if (e.grade === "Pre-Kínder" && e.teacherName === "Profe Jennifer") {
+          cur.set(e.id, { subject: e.subject, teacherName: "Profe Dariana" });
+        }
+      }
+      // 2) Especialistas: nunca en dos grupos a la vez; su asignatura se
+      //    intercambia con una de aula del mismo grupo y día.
+      const busy = new Map([["Profe Yocaira", new Set()], ["Profe Sor Iris", new Set()]]);
+      const byGroupDay = new Map();
+      for (const e of all) {
+        const k = `${e.grade}|${e.section}|${e.tanda}|${e.weekday}`;
+        byGroupDay.set(k, [...(byGroupDay.get(k) ?? []), e]);
+      }
+      for (const list of byGroupDay.values()) {
+        const sorted = [...list].sort((a, b) => a.startMin - b.startMin);
+        for (const e of sorted) {
+          const subj = cur.get(e.id)?.subject ?? e.subject;
+          const spec = specialistOf(subj);
+          if (!spec) continue;
+          const set = busy.get(spec);
+          if (!set) continue;
+          const key = `${e.weekday}-${e.startMin}`;
+          if (!set.has(key)) { set.add(key); continue; }
+          for (const other of sorted) {
+            if (other.id === e.id) continue;
+            const oSubj = cur.get(other.id)?.subject ?? other.subject;
+            if (specialistOf(oSubj)) continue;
+            const oKey = `${other.weekday}-${other.startMin}`;
+            if (set.has(oKey)) continue;
+            cur.set(e.id, { subject: oSubj, teacherName: blockTitular(e.grade, e.tanda) });
+            cur.set(other.id, { subject: subj, teacherName: spec });
+            set.add(oKey);
+            break;
+          }
+        }
+      }
+      for (const e of all) {
+        const c = cur.get(e.id);
+        if (c && (c.subject !== e.subject || c.teacherName !== e.teacherName)) {
+          updateRow("scheduleEntries", e.id, { subject: c.subject, teacherName: c.teacherName });
+        }
+      }
+      setSetting("schedule_conflicts_repair_v1", "1");
+    }
     if (DB.tables.teachers.length === 0) {
       for (const t of TEACHER_SEED) {
         insertRow("teachers", {
@@ -384,7 +501,7 @@
           entryDate: isNew
             ? `2026-0${8 + Math.floor(rand() * 2)}-${String(1 + Math.floor(rand() * 28)).padStart(2, "0")}`
             : `202${3 + Math.floor(rand() * 3)}-08-${String(1 + Math.floor(rand() * 28)).padStart(2, "0")}`,
-          missing: "[]", status: "activo", isExample: 1, createdAt: nowMs(), updatedAt: 1,
+          guardianPhone: null, missing: "[]", status: "activo", isExample: 1, createdAt: nowMs(), updatedAt: 1,
         });
       }
     });
@@ -427,10 +544,17 @@
       const t = titles[i % titles.length];
       insertRow("achievements", { studentId: s.id, title: t[0], description: t[1], date: `2026-11-${String(10 + (i % 15)).padStart(2, "0")}`, createdBy: teacherForGroup(s.grade, s.tanda), createdAt: nowMs(), updatedAt: 1 });
     });
-    const yocairaBusy = new Set();
-    const irisBusy = new Set();
+    // Maestras transversales (una asignatura a la vez, por separado):
+    // Yocaira da Educación Física e Inglés en todos los grados; Sor Iris
+    // da Formación Humana en todos los grados. Cada una lleva su propio
+    // registro de ocupación: si a una hora ya está con otro grupo, la
+    // asignatura de este grupo se INTERCAMBIA con una de aula más adelante
+    // en la misma semana del grupo (la distribución semanal no cambia y
+    // la especialista nunca queda en dos grupos a la vez) — A10: los
+    // datos de ejemplo nacen SIN conflictos falsos.
+    const specBusy = new Map([["Profe Yocaira", new Set()], ["Profe Sor Iris", new Set()]]);
     for (const g of GROUPS) {
-      const aula = teacherForGroup(g.grade, g.tanda);
+      const aula = blockTitular(g.grade, g.tanda);
       const slots = slotsFor(g.tanda, g.level);
       const bySubj = new Map();
       for (const [subj, n] of distribution(g.grade)) bySubj.set(subj, n);
@@ -441,21 +565,38 @@
           if (left > 0 && spread.length < 25) { spread.push(subj); bySubj.set(subj, left - 1); }
         }
       }
-      let k = 0;
-      for (let day = 1; day <= 5; day++) {
-        for (const [start, end] of slots) {
-          const subj = spread[k] ?? "Lengua Española";
-          k += 1;
-          let teacher = aula;
-          if (subj === "Educación Física" || subj === "Inglés") {
-            const key = `${day}-${start}`;
-            if (!yocairaBusy.has(key)) { teacher = "Profe Yocaira"; yocairaBusy.add(key); }
-          } else if (subj === "Formación Humana") {
-            const key = `${day}-${start}`;
-            if (!irisBusy.has(key)) { teacher = "Profe Sor Iris"; irisBusy.add(key); }
+      const perDay = slots.length;
+      const totalPos = perDay * 5;
+      const seq = Array.from({ length: totalPos }, (_, i) => spread[i] ?? "Lengua Española");
+      const posKey = (pos) => {
+        const day = Math.floor(pos / perDay) + 1;
+        const slot = slots[pos % perDay] ?? [0, 0];
+        return { day, start: slot[0], end: slot[1], key: `${day}-${slot[0]}` };
+      };
+      for (let pos = 0; pos < totalPos; pos++) {
+        let subj = seq[pos];
+        let spec = specialistOf(subj);
+        if (spec && specBusy.get(spec)?.has(posKey(pos).key)) {
+          // Intercambio dentro de la semana del grupo: esta asignatura
+          // pasa a un hueco posterior con una asignatura de aula.
+          for (let j = pos + 1; j < totalPos; j++) {
+            const other = seq[j];
+            if (specialistOf(other)) continue;
+            if (specBusy.get(spec)?.has(posKey(j).key)) continue;
+            seq[j] = subj;
+            seq[pos] = other;
+            subj = other;
+            spec = null;
+            break;
           }
-          insertRow("scheduleEntries", { grade: g.grade, section: "A", tanda: g.tanda, weekday: day, startMin: start, endMin: end, subject: subj, teacherName: teacher, room: null, updatedAt: 1 });
         }
+        let teacher = aula;
+        if (spec) {
+          const busySet = specBusy.get(spec);
+          if (busySet && !busySet.has(posKey(pos).key)) { teacher = spec; busySet.add(posKey(pos).key); }
+        }
+        const { day, start, end } = posKey(pos);
+        insertRow("scheduleEntries", { grade: g.grade, section: "A", tanda: g.tanda, weekday: day, startMin: start, endMin: end, subject: subj, teacherName: teacher, room: null, updatedAt: 1 });
       }
     }
     for (const ev of [
@@ -521,12 +662,18 @@
     const key = `${e.grade}|${e.tanda}`;
     const sectionOk = (t) => { const secs = parseArr(t.sections); return secs.length === 0 || secs.includes(e.section); };
     const teaches = (t) => parseArr(t.subjects).includes(e.subject);
-    for (const t of teachers) {
-      if (t.kind === "aula" && sectionOk(t) && teaches(t) && teacherGroups(t).has(key)) return t.name;
-    }
-    for (const t of teachers) {
-      if (sectionOk(t) && teaches(t) && parseArr(t.grades).includes(e.grade) && parseArr(t.tandas).includes(e.tanda)) return t.name;
-    }
+    // Si el nombre GUARDADO en el bloque es una de las maestras que cubren
+    // ese grupo y esa asignatura, manda él: cuando dos titulares comparten
+    // un grado (Dariana y Jennifer en Pre-Kínder y Kínder), el bloque dice
+    // cuál de las dos lo da y la derivación no la pone en dos grupos a la
+    // vez (A10: sin conflictos falsos, sin tocar las fichas de Maestros).
+    const stored = teachers.find((t) => t.name === e.teacherName);
+    const aulaCands = teachers.filter((t) => t.kind === "aula" && sectionOk(t) && teaches(t) && teacherGroups(t).has(key));
+    if (stored && aulaCands.some((t) => t.id === stored.id)) return stored.name;
+    if (aulaCands[0]) return aulaCands[0].name;
+    const anyCands = teachers.filter((t) => sectionOk(t) && teaches(t) && parseArr(t.grades).includes(e.grade) && parseArr(t.tandas).includes(e.tanda));
+    if (stored && anyCands.some((t) => t.id === stored.id)) return stored.name;
+    if (anyCands[0]) return anyCands[0].name;
     return deriveTeacher(teachers, e.grade, e.tanda, e.section) ?? e.teacherName;
   }
   function studentIdsForTeacher(t) {
@@ -679,6 +826,7 @@
     return {
       id: s.id, firstNames: s.firstNames, lastNames: s.lastNames, sex: s.sex, level: s.level,
       grade: s.grade, section: s.section, tanda: s.tanda, type: s.type, entryDate: s.entryDate ?? null,
+      guardianPhone: s.guardianPhone ?? null,
       missing: parseArr(s.missing), status: s.status, isExample: s.isExample === 1,
       teacherName: deriveTeacher(teachers, s.grade, s.tanda, s.section),
       createdAt: s.createdAt,
@@ -782,7 +930,17 @@
       }
       windows.set(s.id, { activeFrom: from, activeUntil: until });
     }
-    const currentSchoolYear = schoolYearForISO(todayISO());
+    // El año en curso lo manda la configuración registrada (B6): si ya
+    // llegó la fecha de inicio de clases del próximo año, el año actual
+    // pasa solo al siguiente. Sin fecha registrada, la regla de
+    // septiembre de siempre. Editar la configuración NUNCA reetiqueta
+    // datos ya guardados: solo gobierna el año en curso en adelante.
+    const syConfig = parseSchoolYearConfig(settingsMap);
+    let currentSchoolYear = schoolYearForISO(todayISO());
+    if (syConfig.startDate && todayISO() >= syConfig.startDate) {
+      const cfgYear = schoolYearForISO(syConfig.startDate);
+      if (cfgYear > currentSchoolYear) currentSchoolYear = cfgYear;
+    }
     const yearsSet = new Set([currentSchoolYear]);
     for (const h of allHistRows) { yearsSet.add(h.schoolYear); yearsSet.add(schoolYearForISO(h.date)); }
     for (const s of allStudents) yearsSet.add(schoolYearForISO(s.entryDate ?? isoFromTs(s.createdAt)));
@@ -915,6 +1073,10 @@
     const mpRows = canCobros ? DB.tables.moraPayments : [];
     const achRows = [...DB.tables.achievements].sort((a, b) => b.id - a.id);
     const visibleAch = role === "Maestra" ? achRows.filter((a) => visibleIds.has(a.studentId)) : achRows;
+    // Calificaciones de los estudiantes visibles para el rol (B3): la
+    // maestra solo recibe las de SUS estudiantes; gestión y coordinadora
+    // (solo lectura) reciben todas.
+    const gradeRows = DB.tables.grades.filter((g) => visibleIds.has(g.studentId));
     const schedRows = [...DB.tables.scheduleEntries].sort((a, b) => (a.weekday - b.weekday) || (a.startMin - b.startMin));
     const eventRows = [...DB.tables.calendarEvents].sort((a, b) => (a.date === b.date ? (a.time ?? "").localeCompare(b.time ?? "") : a.date < b.date ? -1 : 1));
     const categories = [...new Set([...BASE_CATS, ...DB.tables.calendarCategories.map((c) => c.name)])];
@@ -968,7 +1130,12 @@
       schedule: schedRows.map((s) => ({
         id: s.id, grade: s.grade, section: s.section, tanda: s.tanda, weekday: s.weekday,
         startMin: s.startMin, endMin: s.endMin, subject: s.subject, teacherName: deriveEntryTeacher(teacherRows, s), room: s.room ?? null,
+        unavailable: s.unavailable === 1,
       })),
+      grades: gradeRows.map((g) => ({
+        studentId: g.studentId, subject: g.subject, period: g.period, value: g.value ?? null,
+      })),
+      schoolYearConfig: syConfig,
       events: eventRows.map((e) => ({ id: e.id, title: e.title, date: e.date, time: e.time ?? null, category: e.category })),
       categories,
       prospects: prospectRows ? prospectRows.map((p) => ({
@@ -992,6 +1159,7 @@
         return {
           username: f.username, accountExists: f.accountExists === 1, attempts: f.attempts, lastAt: f.lastAt,
           dismissible: !acct || acct.status === "pendiente",
+          locked: f.attempts >= 5 && nowMs() - f.lastAt < 15 * 60 * 1000,
         };
       }) : null,
       staff: staffRows ? staffRows.map((m) => ({ id: m.id, name: m.name, role: m.role, userId: m.userId ?? null })) : null,
@@ -1032,7 +1200,9 @@
       const values = {
         firstNames: args.firstNames, lastNames: args.lastNames, sex: args.sex, level: args.level,
         grade: args.grade, section: args.section, tanda: args.tanda, type: args.type,
-        entryDate: args.entryDate ?? null, missing: JSON.stringify(missingFromValues(args.entryDate ?? null)),
+        entryDate: args.entryDate ?? null,
+        guardianPhone: args.guardianPhone?.trim() ? args.guardianPhone.trim() : null,
+        missing: JSON.stringify(missingFromValues(args.entryDate ?? null)),
       };
       const fullNameStr = `${args.firstNames} ${args.lastNames}`;
       const groupStr = groupLabel({ grade: args.grade, section: args.section, tanda: args.tanda });
@@ -1076,7 +1246,7 @@
     deleteStudent: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora"]);
-      for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements"]) {
+      for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements", "grades"]) {
         for (const r of [...DB.tables[t]]) if (r.studentId === args.id) deleteRow(t, r.id);
       }
       for (const r of [...DB.tables.studentMaterials]) if (r.studentId === args.id) deleteRow("studentMaterials", r.studentId);
@@ -1167,7 +1337,9 @@
         sex: p["sex"] === "M" ? "M" : "F",
         level: p["level"] ?? (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(p["grade"] ?? "") ? "Inicial" : "Primaria"),
         grade: p["grade"] ?? "", section: p["section"] ?? "A", tanda: p["tanda"] ?? "Matutina",
-        type, entryDate: p["entryDate"] || null, missing: JSON.stringify(missing),
+        type, entryDate: p["entryDate"] || null,
+        guardianPhone: p["guardianPhone"]?.trim() ? p["guardianPhone"].trim() : null,
+        missing: JSON.stringify(missing),
         status: goesHistory ? "historial" : "activo", isExample: 0, createdAt: nowMs(),
       });
       if (!goesHistory && p["entryDate"]) {
@@ -1193,7 +1365,7 @@
       requireRole(info, ["Administradora"]);
       const ids = DB.tables.students.filter((s) => s.isExample === 1).map((s) => s.id);
       if (ids.length > 0) {
-        for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements"]) {
+        for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements", "grades"]) {
           for (const r of [...DB.tables[t]]) if (ids.includes(r.studentId)) deleteRow(t, r.id);
         }
         for (const r of [...DB.tables.studentMaterials]) if (ids.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
@@ -1205,7 +1377,9 @@
           firstNames: r.firstNames, lastNames: r.lastNames, sex: r.sex,
           level: ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(r.grade) ? "Inicial" : "Primaria",
           grade: r.grade, section: "A", tanda: r.tanda, type: r.type,
-          entryDate: r.entryDate ?? null, missing: JSON.stringify(rowMissing),
+          entryDate: r.entryDate ?? null,
+          guardianPhone: r.guardianPhone?.trim() ? r.guardianPhone.trim() : null,
+          missing: JSON.stringify(rowMissing),
           status: r.type === "Transferido" || r.type === "Egresado" ? "historial" : "activo",
           isExample: 0, createdAt: nowMs(),
         });
@@ -1293,6 +1467,66 @@
         if (!ach || !own.has(ach.studentId)) throw new Error("Solo puedes eliminar logros de tus estudiantes.");
       }
       deleteRow("achievements", args.id);
+      return ok;
+    },
+
+    // ---------- Calificaciones (B3) ----------
+    saveGrade: async (args) => {
+      const info = requireSession(args.token);
+      if (info.role === "Coordinadora") throw new Error("Tu rol es de solo lectura en Calificaciones.");
+      requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      const student = findRow("students", args.studentId);
+      if (!student) throw new Error("Ese estudiante ya no está en el registro.");
+      // Validación del valor según el nivel: Inicial no lleva números.
+      if (args.value !== null && args.value !== "") {
+        if (student.level === "Inicial") {
+          if (!["L", "EP", "I"].includes(args.value)) throw new Error("En Inicial la nota es literal: L, EP o I.");
+          if (args.period === "P4" || args.period === "RP") throw new Error("En Inicial solo hay 3 periodos (P1, P2 y P3).");
+        } else {
+          const n = Number(args.value);
+          if (!Number.isFinite(n) || n < 0 || n > 100) throw new Error("La nota de Primaria es un número entre 0 y 100.");
+        }
+      }
+      if (info.role === "Maestra") {
+        // A12: la fuente única es Maestros — la maestra solo edita notas
+        // de SUS estudiantes y solo en las asignaturas que tiene
+        // asignadas (la titular, las suyas; la especialista, su columna).
+        const t = teacherRecordForUser(info.user.id);
+        if (!t) throw new Error("Tu cuenta no está vinculada a una maestra.");
+        if (!parseArr(t.subjects).includes(args.subject)) {
+          throw new Error("Solo puedes editar las notas de tus asignaturas asignadas en Maestros.");
+        }
+        const own = ownStudentIds(info.user.id);
+        if (!own.includes(args.studentId)) throw new Error("Solo puedes editar notas de tus estudiantes.");
+      }
+      const value = args.value === "" ? null : args.value;
+      const row = DB.tables.grades.find((g) => g.studentId === args.studentId && g.subject === args.subject && g.period === args.period);
+      if (row) updateRow("grades", row.id, { value });
+      else insertRow("grades", { studentId: args.studentId, subject: args.subject, period: args.period, value });
+      return ok;
+    },
+
+    // ---------- Año escolar configurable (B6) ----------
+    saveSchoolYearConfig: async (args) => {
+      const info = requireSession(args.token);
+      // Excepción deliberada SOLO para esta configuración: también la
+      // Directora y la Coordinadora (igualada en las reglas de la nube).
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const cfg = {
+        startDate: args.startDate ?? null,
+        primariaCloses: args.primariaCloses ?? [],
+        inicialCloses: args.inicialCloses ?? [],
+        internalPeriods: args.internalPeriods === 3 ? 3 : 4,
+        internalCloses: args.internalPeriods === 3 ? (args.internalCloses ?? []) : [],
+      };
+      setSetting("school_year_config", JSON.stringify(cfg));
+      writeHistory([{
+        studentName: "Configuración del año escolar",
+        action: `Inicio de clases: ${cfg.startDate ?? "sin registrar"} · Cierre interno: ${cfg.internalPeriods} periodos`,
+        fromGroup: null, toGroup: null,
+        roleName: `${info.role} · ${info.user.name}`,
+        date: todayISO(),
+      }]);
       return ok;
     },
 
@@ -1414,6 +1648,7 @@
         grade: args.grade, section: args.section, tanda: args.tanda, weekday: args.weekday,
         startMin: args.startMin, endMin: args.endMin, subject: args.subject,
         teacherName: args.teacherName, room: args.room ?? null,
+        unavailable: args.unavailable ? 1 : 0,
       };
       if (args.id) { updateRow("scheduleEntries", args.id, values); return { id: args.id }; }
       const row = insertRow("scheduleEntries", values);
@@ -1436,7 +1671,7 @@
         throw new Error("Tu rol puede editar el horario, pero no eliminar bloques.");
       }
       for (const r of [...DB.tables.scheduleEntries]) deleteRow("scheduleEntries", r.id);
-      for (const e of args.entries) insertRow("scheduleEntries", { ...e, room: e.room ?? null });
+      for (const e of args.entries) insertRow("scheduleEntries", { ...e, room: e.room ?? null, unavailable: e.unavailable ? 1 : 0 });
       return { count: args.entries.length };
     },
 
@@ -1546,7 +1781,7 @@
       const inserted = insertRow("students", {
         firstNames: args.firstNames, lastNames: args.lastNames, sex: args.sex, level,
         grade: args.grade, section: args.section, tanda: args.tanda, type: "Nuevo",
-        entryDate: args.entryDate, missing: "[]", status: "activo", isExample: 0, createdAt: nowMs(),
+        entryDate: args.entryDate, guardianPhone: null, missing: "[]", status: "activo", isExample: 0, createdAt: nowMs(),
       });
       writeHistory([{
         studentName: `${args.firstNames} ${args.lastNames}`, action: "Inscrito",
@@ -1627,6 +1862,15 @@
       clearFailedLogin(args.username);
       return ok;
     },
+    unlockLogin: async (args) => {
+      // Desbloquea un usuario frenado por 5 intentos fallidos (B4): borra
+      // su registro de intentos para que pueda entrar de inmediato, sin
+      // esperar los 15 minutos. Solo administradora.
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      clearFailedLogin(args.username);
+      return ok;
+    },
 
     // ---------- Respaldo (solo administradora, SIN contraseñas) ----------
     exportBackup: async (args) => {
@@ -1639,7 +1883,7 @@
         void passwordHash; void salt; void uid;
         return rest;
       }));
-      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"]) {
+      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"]) {
         put(t, DB.tables[t]);
       }
       return { version: 1, exportedAt: nowMs(), tables };
@@ -1680,7 +1924,7 @@
           restored += 1;
         }
       }
-      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
+      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
       for (const name of known) {
         const rows = args.tables[name];
         if (!rows) continue;
@@ -1842,6 +2086,7 @@
     { table: "moraPayments", col: "pagos", docId: (r) => `m${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
     { table: "achievements", col: "logros", docId: (r) => String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "scheduleEntries", col: "horarios", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "grades", col: "calificaciones", docId: (r) => `${r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "calendarEvents", col: "calendario", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "crmProspects", col: "prospectos", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "studentMaterials", col: "materiales", docId: (r) => String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
@@ -1903,7 +2148,7 @@
   async function pullCollection(map, myGroups) {
     if (cloud.mode !== "cloud" || !cloud.fs) return;
     let q = cloud.fs.collection(map.col);
-    if (myGroups && ["estudiantes", "asistencia", "materiales", "logros"].includes(map.col)) {
+    if (myGroups && ["estudiantes", "asistencia", "materiales", "logros", "calificaciones"].includes(map.col)) {
       if (myGroups.length === 0) return;
       q = q.where("grupoKey", "in", myGroups.slice(0, 30));
     }
@@ -1935,6 +2180,20 @@
             const row = DB.tables.settings.find((r) => r.key === k);
             if (row) row.value = String(v); else DB.tables.settings.push({ key: k, value: String(v), updatedAt: data.updatedAt ?? nowMs() });
           }
+          scheduleSave();
+        }
+      }
+    } catch { /* sin permiso o sin red */ }
+    // B6: la configuración del año escolar baja de su propio documento
+    // (ajustes/anoEscolar), con la regla de siempre: gana el más reciente.
+    try {
+      const ano = await cloud.fs.collection("ajustes").doc("anoEscolar").get();
+      if (ano.exists) {
+        const data = ano.data();
+        const row = DB.tables.settings.find((r) => r.key === "school_year_config");
+        if (typeof data.value === "string" && (data.updatedAt ?? 0) > (row?.updatedAt ?? 0)) {
+          if (row) { row.value = data.value; row.updatedAt = data.updatedAt ?? nowMs(); }
+          else DB.tables.settings.push({ key: "school_year_config", value: data.value, updatedAt: data.updatedAt ?? nowMs() });
           scheduleSave();
         }
       }
@@ -1981,7 +2240,7 @@
       if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "materiales", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
       let q = cloud.fs.collection(map.col);
-      if (myGroups && ["estudiantes", "asistencia", "materiales", "logros"].includes(map.col)) {
+      if (myGroups && ["estudiantes", "asistencia", "materiales", "logros", "calificaciones"].includes(map.col)) {
         if (myGroups.length === 0) continue;
         q = q.where("grupoKey", "in", myGroups.slice(0, 30));
       }
@@ -2007,13 +2266,35 @@
     try {
       for (const key of keys) {
         if (key === "settings:general") {
+          // B6: la configuración del año escolar viaja en su PROPIO
+          // documento (ajustes/anoEscolar): es el ÚNICO ajuste que la
+          // Directora y la Coordinadora también pueden escribir en la
+          // nube (excepción deliberada, igualada en las reglas). Se
+          // empuja primero y por separado del documento general.
+          try {
+            const cfgRow = DB.tables.settings.find((r) => r.key === "school_year_config");
+            if (cfgRow) {
+              const refA = cloud.fs.collection("ajustes").doc("anoEscolar");
+              const snapA = await refA.get().catch(() => null);
+              const remoteA = snapA?.exists ? (snapA.data().updatedAt ?? 0) : 0;
+              if (remoteA > (cfgRow.updatedAt ?? 0) && snapA?.exists) {
+                cfgRow.value = String(snapA.data().value ?? cfgRow.value);
+                scheduleSave();
+              } else {
+                await refA.set({ value: cfgRow.value, updatedAt: cfgRow.updatedAt ?? nowMs() }, { merge: true });
+              }
+            }
+          } catch { /* sin permiso o sin red: se reintenta en el próximo empuje */ }
           const values = getSettingsMap();
           delete values["__cloud_updated"];
           const ref = cloud.fs.collection("ajustes").doc("general");
           const snap = await ref.get().catch(() => null);
           const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
           const localUpdated = nowMs();
-          if (remoteUpdated <= localUpdated) await ref.set({ values, updatedAt: localUpdated }, { merge: true });
+          // El documento general solo lo escribe la administradora (así
+          // lo dicen las reglas): si este rol no puede, el rechazo no
+          // debe frenar el resto de la sincronización.
+          if (remoteUpdated <= localUpdated) await ref.set({ values, updatedAt: localUpdated }, { merge: true }).catch(() => {});
           dirty.delete(key);
           continue;
         }
@@ -2048,7 +2329,7 @@
         if (!map) { dirty.delete(key); continue; }
         let row = null;
         if (map.table === "studentMaterials") row = DB.tables.studentMaterials.find((r) => String(r.studentId) === idStr) ?? null;
-        else if (map.findBy && (map.table === "attendance" || map.table === "monthStatus" || map.table === "teacherEnrollments")) {
+        else if (map.findBy && (map.table === "attendance" || map.table === "monthStatus" || map.table === "teacherEnrollments" || map.table === "grades")) {
           row = DB.tables[table].find((r) => String(map.keyOf(r)) === idStr) ?? null;
           // markDirty guardó el id numérico; para estas tablas se busca también por id.
           if (!row) row = findRow(table, Number(idStr));
@@ -2105,6 +2386,9 @@
   }
   async function localLogin(args) {
     ensureSeed();
+    // Freno B4: mientras dura el bloqueo no se cuentan más intentos (para
+    // no extenderlo solo); el contador se reinicia con un ingreso correcto.
+    assertNotLocked(args.username);
     const user = DB.tables.users.find((u) => u.username === String(args.username).toLowerCase());
     if (!user) {
       recordFailedLogin(String(args.username).trim(), false);
@@ -2305,6 +2589,9 @@
   }
   async function cloudLogin(args) {
     ensureSeed();
+    // Freno B4 también en la nube: el bloqueo es por usuario en este
+    // equipo y se revisa antes de tocar Firebase.
+    assertNotLocked(args.username);
     const username = String(args.username).trim().toLowerCase();
     let authErrorCode = null;
     let cred = null;

@@ -3,10 +3,19 @@
 // JUNTO al index.html publicado (misma carpeta). Todas las rutas son
 // relativas a su propia ubicación, así funciona en cualquier subcarpeta
 // (https://usuario.github.io/mi-gestion-escolar/ incluido).
-// Estrategia: la app y sus archivos se guardan en caché al abrir con red
-// (cache-first para estáticos) y las llamadas de datos van red-primero con
-// respaldo en caché; sin internet la app abre al instante desde la caché.
-const CACHE = "mge-v1";
+//
+// REGLA DE DESPLIEGUE (B2): sube el número de CACHE en CADA despliegue
+// (mge-v2, mge-v3, …). Un equipo que ya abrió la app solo recibe la
+// versión nueva si el nombre de la caché cambia; si no, puede seguir
+// usando la versión vieja indefinidamente.
+//
+// Estrategia: los archivos de LÓGICA y CONFIGURACIÓN (.js, .css, .json,
+// incluido firebase-config.js) se piden PRIMERO A LA RED y la caché es
+// solo el respaldo sin conexión — así un arreglo llega en cuanto el
+// equipo vuelve a tener internet. La página y el resto de estáticos
+// (íconos, fuentes) también van red-primero con respaldo en caché, para
+// que sin internet la app abra al instante desde la copia guardada.
+const CACHE = "mge-v2";
 const CORE = ["./", "./index.html", "./manifest.json"];
 
 self.addEventListener("install", (event) => {
@@ -41,13 +50,16 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
-  // Estáticos (JS/CSS/íconos/fuentes del propio sitio): caché primero.
+  // TODO lo demás (lógica, configuración, íconos): RED PRIMERO; la caché
+  // solo responde cuando no hay conexión. Nada se sirve viejo habiendo red.
   event.respondWith(
-    caches.match(req).then((hit) => hit ?? fetch(req).then((res) => {
-      const copy = res.clone();
-      caches.open(CACHE).then((cache) => cache.put(req, copy));
-      return res;
-    }))
+    fetch(req)
+      .then((res) => {
+        const copy = res.clone();
+        caches.open(CACHE).then((cache) => cache.put(req, copy));
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });
 
