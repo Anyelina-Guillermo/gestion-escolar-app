@@ -139,6 +139,10 @@
     "recoveryCodes", "reminderAcks"];
   let DB = null; // { tables: {name: [rows]}, seq: {name: n}, tombstones: [{table,id,updatedAt}] }
   const dirty = new Set(); // "tabla:id" pendientes de subir a la nube
+  // P22: mientras se siembra el EJEMPLO, nada entra en la cola de subida:
+  // los datos de ejemplo son SOLO de este equipo y jamás suben a la nube
+  // a mezclarse con los reales (la primera bajada los sustituye).
+  let SEEDING = false;
 
   function emptyDb() {
     const tables = {}; const seq = {};
@@ -175,7 +179,10 @@
     scheduleSave();
     schedulePush();
   }
-  function markDirty(table, id) { dirty.add(`${table}:${id}`); scheduleSave(); schedulePush(); }
+  function markDirty(table, id) {
+    if (!SEEDING) { dirty.add(`${table}:${id}`); schedulePush(); }
+    scheduleSave();
+  }
   function findRow(table, id) { return DB.tables[table].find((r) => r.id === id) ?? null; }
 
   // Persistencia: IndexedDB (principal) con respaldo en localStorage.
@@ -262,7 +269,10 @@
     const row = DB.tables.settings.find((r) => r.key === key);
     if (row) { row.value = value; row.updatedAt = nowMs(); }
     else insertRow("settings", { key, value });
-    dirty.add("settings:general"); scheduleSave(); schedulePush();
+    // P22: sembrando el ejemplo, los ajustes por defecto de ESTE equipo no
+    // se empujan: un equipo nuevo no puede pisar los precios de la nube.
+    if (!SEEDING) { dirty.add("settings:general"); schedulePush(); }
+    scheduleSave();
   }
 
   // Historial de precios de Cobros (P13): cada mes se debe a los precios
@@ -388,7 +398,15 @@
     if (subject === "Formación Humana") return "Profe Sor Iris";
     return null;
   }
+  // P22: la siembra corre SIEMPRE con SEEDING activo: nada de lo sembrado
+  // (ni las reparaciones únicas sobre lo sembrado) entra en la cola de
+  // subida a la nube. El ejemplo vive solo en este equipo.
   function ensureSeed() {
+    if (SEEDING) return;
+    SEEDING = true;
+    try { ensureSeedImpl(); } finally { SEEDING = false; }
+  }
+  function ensureSeedImpl() {
     const settingsMap = getSettingsMap();
     const setIfAbsent = (k, v) => { if (!(k in settingsMap)) setSetting(k, v); };
     setIfAbsent("cuota", "3000");
@@ -442,16 +460,19 @@
             bi += takeB; gi += takeG;
             for (const s of chosen) {
               if (s.grade !== g.grade || s.tanda !== g.tanda || s.level !== g.level) {
-                s.grade = g.grade; s.tanda = g.tanda; s.level = g.level; s.updatedAt = nowMs();
-                markDirty("students", s.id);
+                s.grade = g.grade; s.tanda = g.tanda; s.level = g.level;
+                // P22: un estudiante de EJEMPLO conserva su marca vieja
+                // (updatedAt=1): si la nube ya tiene su ficha, la de la
+                // nube gana siempre y esta redistribución local no sube.
+                if (s.isExample !== 1) { s.updatedAt = nowMs(); markDirty("students", s.id); }
               }
             }
           });
           const lastG = GROUPS[GROUPS.length - 1];
           for (const s of [...boys.slice(bi), ...girls.slice(gi)]) {
             if (s.grade !== lastG.grade || s.tanda !== lastG.tanda) {
-              s.grade = lastG.grade; s.tanda = lastG.tanda; s.level = lastG.level; s.updatedAt = nowMs();
-              markDirty("students", s.id);
+              s.grade = lastG.grade; s.tanda = lastG.tanda; s.level = lastG.level;
+              if (s.isExample !== 1) { s.updatedAt = nowMs(); markDirty("students", s.id); }
             }
           }
           DB.tables.teacherEnrollments = [];
@@ -529,7 +550,10 @@
       }
       setSetting("schedule_conflicts_repair_v1", "1");
     }
-    if (DB.tables.teachers.length === 0) {
+    // P22: si este equipo ya adoptó la nube una vez (cloud_synced_once),
+    // la nube es su fuente: no se vuelve a sembrar ejemplo encima.
+    const cloudAdopted = cloudConfigured() && settingsMap["cloud_synced_once"] === "1";
+    if (DB.tables.teachers.length === 0 && !cloudAdopted) {
       for (const t of TEACHER_SEED) {
         insertRow("teachers", {
           name: t.name, kind: t.kind, subjects: JSON.stringify(t.subjects), grades: JSON.stringify(t.grades),
@@ -539,6 +563,7 @@
       }
     }
     if (DB.tables.students.length > 0) return;
+    if (cloudAdopted) return;
     const rand = mulberry32(20261128);
     const pick = (arr) => arr[Math.floor(rand() * arr.length)];
     const newStudents = [];
@@ -961,7 +986,16 @@
     const mora = Number(settingsMap["mora"] ?? "200") || 200;
     const exampleMode = (settingsMap["example_mode"] ?? "1") === "1";
     const teacherRows = [...DB.tables.teachers].sort((a, b) => a.id - b.id);
-    const allStudents = [...DB.tables.students].sort((a, b) => String(a.lastNames).localeCompare(String(b.lastNames)));
+    // P22: UN solo criterio de orden para TODOS los equipos: apellidos,
+    // nombres, grado, tanda y sección. Sin desempates, dos equipos con los
+    // mismos datos podían mostrarlos en distinto orden (el orden local de
+    // inserción no es el mismo en cada equipo).
+    const allStudents = [...DB.tables.students].sort((a, b) =>
+      String(a.lastNames).localeCompare(String(b.lastNames), "es")
+      || String(a.firstNames).localeCompare(String(b.firstNames), "es")
+      || String(a.grade).localeCompare(String(b.grade), "es")
+      || String(a.tanda).localeCompare(String(b.tanda), "es")
+      || String(a.section).localeCompare(String(b.section), "es"));
     const activeStudents = allStudents.filter((s) => s.status === "activo");
     const isNewType = (t) => t === "Nuevo";
     const isReType = (t) => t === "Reinscrito" || t === "Promovido";
@@ -1317,6 +1351,10 @@
       recoveryCodesLeft: role === "Administradora" && parseArr(info.user.roles).includes("Administradora")
         ? DB.tables.recoveryCodes.filter((c) => c.userId === info.user.id && c.usedAt == null).length
         : -1,
+      // P22: estado REAL de la sincronización de ESTE equipo, para que la
+      // app lo muestre (sincronizado / sincronizando / sin subir) en vez
+      // de fingir que todo lo guardado ya está en la nube.
+      cloudSync: cloudSyncInfo(),
     };
   }
 
@@ -2229,7 +2267,24 @@
     pushing: false,
     pushTimer: null,
     ready: null,
+    // P22: estado REAL de la sincronización, visible en la app (getData):
+    // cuántos cambios esperan subir y el último error de subida. Nada se
+    // guarda «en silencio» como si estuviera sincronizado.
+    lastPushError: null,
+    lastPushAt: 0,
+    lastPullAt: 0,
+    resumePromise: null,
   };
+  // Lo que la interfaz muestra del estado de la nube en este equipo.
+  function cloudSyncInfo() {
+    return {
+      configured: cloudConfigured(),
+      mode: cloud.mode,
+      active: cloud.sessionActiva,
+      pending: dirty.size,
+      lastError: cloud.lastPushError,
+    };
+  }
   function cloudConfigured() {
     const c = window.MGE_FIREBASE_CONFIG;
     return !!(c && typeof c.apiKey === "string" && c.apiKey.trim() !== "" && typeof c.projectId === "string" && c.projectId.trim() !== "");
@@ -2435,36 +2490,46 @@
     try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
   }
   async function pullCollection(map, myGroups) {
-    if (cloud.mode !== "cloud" || !cloud.fs) return;
+    if (cloud.mode !== "cloud" || !cloud.fs) return null;
     let q = cloud.fs.collection(map.col);
     if (map.table === "reminderAcks") {
       // P3: cada persona baja SOLO sus entendidos (las reglas de la nube
       // no dejan leer los de otra persona).
       const me = cloud.lastUser?.username;
-      if (!me) return;
+      if (!me) return null;
       q = q.where("username", "==", me);
     }
     if (myGroups && ["estudiantes", "asistencia", "materiales", "logros", "calificaciones"].includes(map.col)) {
-      if (myGroups.length === 0) return;
+      if (myGroups.length === 0) return null;
       q = q.where("grupoKey", "in", myGroups.slice(0, 30));
     }
     const snap = await q.get();
     let changed = false;
-    for (const d of snap.docs) if (mergeRemoteDoc(map, d.id, d.data())) changed = true;
+    const seen = new Set();
+    for (const d of snap.docs) { seen.add(d.id); if (mergeRemoteDoc(map, d.id, d.data())) changed = true; }
     if (changed) notifyUiRefresh();
+    return seen;
   }
   async function pullAll(role, teacherRec) {
     if (cloud.mode !== "cloud") return;
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
+    let studentCloudIds = null; // ids de «estudiantes» vistos en la nube
+    const pushJob = (map, groups) => {
+      if (map.table === "students") {
+        jobs.push(pullCollection(map, groups).then((seen) => { if (seen) studentCloudIds = seen; }).catch(() => {}));
+      } else {
+        jobs.push(pullCollection(map, groups).catch(() => {}));
+      }
+    };
     for (const map of CLOUD_MAP) {
       if (role === "Coordinadora" && ["estudiantes", "asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones"].includes(map.col)) {
-        if (map.col === "estudiantes") jobs.push(pullCollection(map, null).catch(() => {}));
+        if (map.col === "estudiantes") pushJob(map, null);
         continue;
       }
       if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
-      jobs.push(pullCollection(map, myGroups).catch(() => {}));
+      pushJob(map, myGroups);
     }
     // Ajustes y categorías (documentos únicos).
     try {
@@ -2510,10 +2575,49 @@
       try {
         const profiles = await listProfiles();
         for (const p of profiles) profileToLocalUser(p.uid, p.data);
+        // P22: la bajada también BORRA el espejo local de las cuentas que
+        // ya no existen en la nube (una solicitud RECHAZADA desaparecía de
+        // la nube pero quedaba para siempre en los demás equipos, porque
+        // la bajada solo insertaba y actualizaba, jamás retiraba). Nunca
+        // se retira la cuenta de la propia sesión ni una cuenta que aún
+        // no tiene uid (solo existe en este equipo).
+        const cloudUids = new Set(profiles.map((p) => p.uid));
+        let pruned = false;
+        for (const u of [...DB.tables.users]) {
+          if (u.uid && !cloudUids.has(u.uid) && u.id !== cloud.lastUser?.id) {
+            const i = DB.tables.users.indexOf(u);
+            if (i !== -1) DB.tables.users.splice(i, 1);
+            DB.tables.sessions = DB.tables.sessions.filter((s) => s.userId !== u.id);
+            pruned = true;
+          }
+        }
+        if (pruned) { scheduleSave(); notifyUiRefresh(); }
       } catch { /* noop */ }
     }
     if (role === "Administradora") await pullAlerts();
     await Promise.all(jobs);
+    cloud.lastPullAt = nowMs();
+    // P22: la primera bajada SUSTITUYE al ejemplo: si este equipo sigue en
+    // modo ejemplo y la nube ya tiene estudiantes, los de ejemplo que la
+    // nube no conoce se retiran (con sus datos hijos) antes de cualquier
+    // subida — el ejemplo nunca se mezcla con los datos reales.
+    if (role !== "Maestra" && studentCloudIds && studentCloudIds.size > 0 && (getSettingsMap()["example_mode"] ?? "1") === "1") {
+      const doomed = DB.tables.students.filter((s) => s.isExample === 1 && !studentCloudIds.has(String(s.id)));
+      if (doomed.length > 0) {
+        const ids = new Set(doomed.map((s) => s.id));
+        DB.tables.students = DB.tables.students.filter((s) => !ids.has(s.id));
+        for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements", "grades"]) {
+          DB.tables[t] = DB.tables[t].filter((r) => !ids.has(r.studentId));
+        }
+        DB.tables.studentMaterials = DB.tables.studentMaterials.filter((r) => !ids.has(r.studentId));
+        scheduleSave();
+        notifyUiRefresh();
+      }
+    }
+    // Este equipo ya adoptó la nube: no vuelve a sembrar ejemplo.
+    if (studentCloudIds && studentCloudIds.size > 0 && getSettingsMap()["cloud_synced_once"] !== "1") {
+      setSetting("cloud_synced_once", "1");
+    }
   }
   function subscribeCloud(role, teacherRec) {
     for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
@@ -2525,7 +2629,22 @@
       try {
         cloud.unsubs.push(cloud.fs.collection("usuarios").onSnapshot((snap) => {
           let changed = false;
-          for (const d of snap.docs) { profileToLocalUser(d.id, d.data()); changed = true; }
+          // P22: los cambios «removed» también se aplican: si una cuenta
+          // se borra en la nube (rechazo), desaparece de este equipo al
+          // momento, no se queda como espejo eterno.
+          for (const ch of snap.docChanges()) {
+            if (ch.type === "removed") {
+              const local = DB.tables.users.find((u) => u.uid === ch.doc.id);
+              if (local && local.id !== cloud.lastUser?.id) {
+                DB.tables.users.splice(DB.tables.users.indexOf(local), 1);
+                DB.tables.sessions = DB.tables.sessions.filter((s) => s.userId !== local.id);
+                scheduleSave();
+              }
+            } else {
+              profileToLocalUser(ch.doc.id, ch.doc.data());
+            }
+            changed = true;
+          }
           if (changed) notifyUiRefresh();
         }, () => { /* permiso o red: la bajada al entrar cubre */ }));
       } catch { /* noop */ }
@@ -2554,16 +2673,35 @@
       } catch { /* noop */ }
     }
   }
-  function schedulePush() {
+  // P22: aplica en local los valores del documento ajustes/general de la
+  // nube (la misma fusión que hace la bajada completa).
+  function applyRemoteSettings(values, stamp) {
+    for (const [k, v] of Object.entries(values ?? {})) {
+      if (k === "__cloud_updated") continue;
+      const row = DB.tables.settings.find((r) => r.key === k);
+      if (row) { row.value = String(v); row.updatedAt = stamp ?? nowMs(); }
+      else DB.tables.settings.push({ id: ++DB.seq.settings, key: k, value: String(v), updatedAt: stamp ?? nowMs() });
+    }
+    scheduleSave();
+  }
+  // Un rechazo por PERMISOS es permanente (este rol no puede escribir ese
+  // documento): reintentarlo en bucle no lo arregla. Un fallo de RED sí se
+  // reintenta: la clave se queda en la cola y la app lo muestra.
+  function isPermissionError(e) {
+    const code = String(e?.code ?? "");
+    return code.includes("permission-denied");
+  }
+  function schedulePush(delayMs) {
     if (cloud.mode !== "cloud") return;
     if (cloud.pushTimer) return;
-    cloud.pushTimer = setTimeout(() => { cloud.pushTimer = null; void pushDirty(); }, 400);
+    cloud.pushTimer = setTimeout(() => { cloud.pushTimer = null; void pushDirty(); }, delayMs ?? 400);
   }
   async function pushDirty() {
     if (cloud.mode !== "cloud" || !cloud.fs || !cloud.sessionActiva || cloud.pushing) return;
     if (dirty.size === 0) return;
     cloud.pushing = true;
     const keys = [...dirty];
+    let madeProgress = false;
     try {
       for (const key of keys) {
         if (key === "settings:general") {
@@ -2591,38 +2729,74 @@
           const ref = cloud.fs.collection("ajustes").doc("general");
           const snap = await ref.get().catch(() => null);
           const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
-          const localUpdated = nowMs();
+          // P22: la marca del documento general es la del cambio local MÁS
+          // RECIENTE, no «ahora»: antes era nowMs() siempre, así que un
+          // equipo nuevo empujaba sus precios POR DEFECTO sobre los de la
+          // nube aunque la nube fuera más nueva.
+          const localUpdated = DB.tables.settings.reduce((m, r) => Math.max(m, r.updatedAt ?? 0), 0);
           // El documento general solo lo escribe la administradora (así
           // lo dicen las reglas): si este rol no puede, el rechazo no
           // debe frenar el resto de la sincronización.
-          if (remoteUpdated <= localUpdated) await ref.set({ values, updatedAt: localUpdated }, { merge: true }).catch(() => {});
-          dirty.delete(key);
+          if (remoteUpdated > localUpdated) {
+            // La nube manda: se adoptan sus valores y no queda nada por subir.
+            if (snap?.exists) applyRemoteSettings(snap.data().values ?? {}, remoteUpdated);
+            dirty.delete(key);
+            madeProgress = true;
+          } else if (remoteUpdated < localUpdated) {
+            // P22: si la escritura FALLA, la clave NO sale de la cola: el
+            // cambio queda visiblemente «sin subir», nunca se pierde en
+            // silencio fingiendo que sincronizó.
+            try {
+              await ref.set({ values, updatedAt: localUpdated }, { merge: true });
+              dirty.delete(key);
+              madeProgress = true;
+            } catch (e) {
+              if (isPermissionError(e)) { dirty.delete(key); madeProgress = true; }
+              else cloud.lastPushError = "Ajustes: " + (e?.message ?? "sin conexión");
+            }
+          } else {
+            dirty.delete(key);
+            madeProgress = true;
+          }
           continue;
         }
         if (key === "calendarCategories:all") {
           const ref = cloud.fs.collection("categorias").doc("lista");
-          await ref.set({ names: DB.tables.calendarCategories.map((c) => c.name), updatedAt: nowMs() }, { merge: true }).catch(() => {});
-          dirty.delete(key);
+          try {
+            await ref.set({ names: DB.tables.calendarCategories.map((c) => c.name), updatedAt: nowMs() }, { merge: true });
+            dirty.delete(key);
+            madeProgress = true;
+          } catch (e) {
+            if (isPermissionError(e)) { dirty.delete(key); madeProgress = true; }
+            else cloud.lastPushError = "Categorías: " + (e?.message ?? "sin conexión");
+          }
           continue;
         }
         if (key === "studentMaterials:all") {
           for (const r of DB.tables.studentMaterials) dirty.add(`studentMaterials:${r.studentId}`);
           dirty.delete(key);
+          madeProgress = true;
           continue;
         }
         if (key.startsWith("del:")) {
           const [, table, idStr] = key.split(":");
           const map = mapFor(table);
           const tomb = DB.tombstones.find((t) => t.table === table && String(t.id) === idStr);
+          let resolved = true;
           if (map && tomb) {
             const docId = tomb.docId ?? null;
             if (docId) {
               const ref = cloud.fs.collection(map.col).doc(docId);
-              const snap = await ref.get().catch(() => null);
-              if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true }).catch(() => {});
+              try {
+                const snap = await ref.get();
+                if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true });
+              } catch (e) {
+                if (isPermissionError(e)) resolved = true;
+                else { resolved = false; cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión"); }
+              }
             }
           }
-          dirty.delete(key);
+          if (resolved) { dirty.delete(key); madeProgress = true; }
           continue;
         }
         const [table, idStr] = key.split(":");
@@ -2645,12 +2819,26 @@
           dirty.delete(key);
           continue;
         }
-        await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() }).catch(() => {});
-        dirty.delete(key);
+        try {
+          await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+          dirty.delete(key);
+          madeProgress = true;
+        } catch (e) {
+          // P22: la subida falló (red): la clave SE QUEDA en la cola, el
+          // error queda anotado y la app muestra «sin subir». Antes el
+          // error se tragaba y la clave salía de la cola: el cambio se
+          // perdía en silencio como si hubiera sincronizado.
+          if (isPermissionError(e)) { dirty.delete(key); madeProgress = true; }
+          else cloud.lastPushError = (map.col ?? table) + ": " + (e?.message ?? "sin conexión");
+        }
       }
     } finally {
       cloud.pushing = false;
-      if (dirty.size > 0) schedulePush();
+      if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); }
+      else {
+        const hasNew = [...dirty].some((k) => !keys.includes(k));
+        schedulePush(madeProgress || hasNew ? 400 : 15000);
+      }
     }
   }
   window.addEventListener("online", () => {
@@ -2659,6 +2847,12 @@
     // sube lo pendiente (en conflicto gana el cambio más reciente).
     if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
       void afterLoginSync(cloud.lastUser, cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0]);
+    } else if (cloud.mode === "cloud" && !cloud.sessionActiva) {
+      // P22: la sesión restaurada aún no reanudó la nube (p. ej. la app se
+      // abrió sin conexión): al volver el internet se reanuda ahora.
+      const sess = DB?.tables.sessions[DB.tables.sessions.length - 1];
+      const u = sess && !sess.cloudless ? findRow("users", sess.userId) : null;
+      if (u?.uid) void resumeCloudSession(u, sess.activeRole);
     }
   });
   // P18: respaldo del tiempo real — los oyentes de Firestore avisan al
@@ -2670,6 +2864,9 @@
     if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser && navigator.onLine) {
       const role = cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0];
       void pullAll(role, teacherRecordForUser(cloud.lastUser.id)).catch(() => {});
+      // P22: también se reintenta SUBIR lo pendiente (antes este respaldo
+      // solo bajaba: una subida fallida quedaba olvidada).
+      void pushDirty();
     }
   }, 30000);
   document.addEventListener("visibilitychange", () => {
@@ -2677,6 +2874,7 @@
     if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
       const role = cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0];
       void pullAll(role, teacherRecordForUser(cloud.lastUser.id)).catch(() => {});
+      void pushDirty();
     }
   });
 
@@ -2916,7 +3114,66 @@
       await pullAll(role, teacherRec);
       subscribeCloud(role, teacherRec);
       await pushDirty();
+      // P22: AUTOCURACIÓN del marcador de fundación. El marcador
+      // ajustes/fundacion solo se escribía al crear la fundadora y con el
+      // error tragado: si esa escritura falló una vez, la nube quedaba
+      // SIN marcador para siempre y un equipo nuevo volvía a ofrecer la
+      // «cuenta fundadora». Si la sesión activa es de la Administradora,
+      // el marcador tiene que existir: se crea si falta.
+      try {
+        if (parseArr(localUser.roles).includes("Administradora") && localUser.uid) {
+          const fRef = cloud.fs.collection("ajustes").doc("fundacion");
+          const fSnap = await fRef.get();
+          if (!fSnap.exists) await fRef.set({ uid: localUser.uid, createdAt: nowMs() });
+        }
+      } catch { /* sin red o sin permiso: se reintenta en la próxima entrada */ }
     } catch { /* la sincronización se reintenta sola */ }
+  }
+  // P22 — LA causa del «no es tiempo real» en la app instalada: la nube
+  // solo se activaba (cloud.sessionActiva = true) durante un inicio de
+  // sesión FRESCO dentro de la misma carga de página. Al reabrir la app
+  // con la sesión guardada (30 días), sessionInfo devolvía la sesión local
+  // sin reactivar NADA: sin oyentes, sin bajada y con pushDirty()
+  // retornando en silencio — el equipo quedaba sordo hasta un nuevo
+  // login completo. resumeCloudSession reanuda la nube desde la sesión
+  // restaurada: espera al usuario persistido de Firebase Auth, confirma
+  // que es la misma cuenta, baja su ficha y, si está activa, enciende la
+  // sincronización completa (bajada + oyentes + subida de pendientes).
+  function waitAuthUser(timeoutMs) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (u) => { if (!done) { done = true; resolve(u); } };
+      const timer = setTimeout(() => finish(cloud.auth?.currentUser ?? null), timeoutMs);
+      try {
+        const unsub = cloud.auth.onAuthStateChanged((u) => {
+          clearTimeout(timer);
+          try { unsub(); } catch { /* noop */ }
+          finish(u);
+        });
+      } catch { /* sin SDK: el temporizador resuelve con currentUser */ }
+    });
+  }
+  async function resumeCloudSession(localUser, role) {
+    if (cloud.mode !== "cloud" || cloud.sessionActiva || !cloud.auth || !cloud.fs || !localUser?.uid) return false;
+    if (cloud.resumePromise) return cloud.resumePromise;
+    cloud.resumePromise = (async () => {
+      try {
+        const au = await waitAuthUser(6000);
+        if (!au || au.uid !== localUser.uid) return false;
+        const prof = await fetchProfile(au.uid);
+        // Sin ficha en la nube: la cuenta fue eliminada (o nunca llegó);
+        // sessionInfo se encarga de invalidar la sesión muerta.
+        if (!prof) return false;
+        const fresh = profileToLocalUser(au.uid, prof.data);
+        if (prof.data.estado !== "activa") return false;
+        cloud.sessionUid = au.uid;
+        cloud.sessionActiva = true;
+        await afterLoginSync(fresh, role ?? parseArr(fresh.roles)[0]);
+        return true;
+      } catch { return false; }
+      finally { cloud.resumePromise = null; }
+    })();
+    return cloud.resumePromise;
   }
   async function cloudLogin(args) {
     ensureSeed();
@@ -3034,12 +3291,31 @@
   // jamás desde el almacenamiento local de este equipo, que en un equipo
   // nuevo está vacío aunque la nube ya tenga su Administradora fundadora.
   async function cloudFoundationState() {
-    try {
-      if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
-      if (!cloud.auth.currentUser) return null;
-      const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
-      return f.exists === true;
-    } catch { return null; }
+    // P22: un fallo TRANSITORIO (SDK en frío, red que parpadea al abrir)
+    // no debe decidir el camino de registro: se reintenta una vez tras
+    // una pausa breve antes de declarar «no se pudo comprobar».
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+        if (!cloud.auth.currentUser) { if (attempt === 0) { await new Promise((r) => setTimeout(r, 800)); continue; } return null; }
+        const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+        return f.exists === true;
+      } catch {
+        if (attempt === 0) { await new Promise((r) => setTimeout(r, 800)); continue; }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // P22: una acción sobre una cuenta QUE VIVE EN LA NUBE (tiene uid) no
+  // puede aplicarse «solo en local» en silencio: si este equipo no está
+  // en modo nube (SDK caído, sin conexión), la acción se detiene con un
+  // mensaje claro en vez de fingir que valió para todos los equipos.
+  function requireCloudForAccount(target, accion) {
+    if (target?.uid && cloudConfigured() && cloud.mode !== "cloud") {
+      throw new Error(`Sin conexión con la nube: ${accion} no se aplicó. Conéctate a internet y vuelve a intentarlo, para que valga en todos los equipos.`);
+    }
   }
 
   // ------------------------------------------------------------------ acciones de cuentas (despacho)
@@ -3177,6 +3453,29 @@
     },
     sessionInfo: async (args) => {
       const info = requireSession(args.token);
+      // P22: sesión restaurada (la app se reabrió con la sesión de 30
+      // días): se REANUDA la nube en esta carga. Sin esto el equipo no
+      // escuchaba ni subía nada hasta un login completo.
+      if (cloud.mode === "cloud" && !cloud.sessionActiva && !info.sess.cloudless && info.user.uid) {
+        await resumeCloudSession(info.user, info.role);
+        // Si hay usuario de Firebase de ESTA cuenta pero su ficha ya no
+        // existe en la nube, la cuenta fue eliminada: la sesión local
+        // está muerta y se descarta (antes el espejo local la mantenía
+        // «viva» para siempre en este equipo).
+        try {
+          const au = cloud.auth?.currentUser;
+          if (au && au.uid === info.user.uid) {
+            const prof = await fetchProfile(au.uid);
+            if (!prof) {
+              deleteRow("sessions", info.sess.id);
+              throw new Error("Tu cuenta ya no existe en la nube. Habla con la administradora.");
+            }
+          }
+        } catch (e) {
+          if (e instanceof Error && e.message.startsWith("Tu cuenta ya no existe")) throw e;
+          /* sin red: la sesión local sigue valiendo en este equipo */
+        }
+      }
       return {
         user: {
           id: info.user.id, name: info.user.name, username: info.user.username,
@@ -3277,20 +3576,33 @@
       const target = findRow("users", args.userId);
       if (!target) throw new Error("Esa solicitud ya no existe.");
       if (target.status !== "pendiente") throw new Error("Esa cuenta ya no está pendiente de aprobación.");
+      // P22: aprobar una cuenta de la nube SIN nube dejaría la aprobación
+      // solo en este equipo y nadie más la vería: se detiene en voz alta.
+      requireCloudForAccount(target, "la aprobación");
       const counts = activeRoleCounts();
       if (roleFull(counts, args.role)) throw new Error(roleFullMessage(args.role));
       const tp = parseTeacherPick(target.teacherPick);
+      const before = { roles: target.roles, status: target.status, teacherPick: target.teacherPick };
       updateRow("users", args.userId, { roles: JSON.stringify([args.role]), status: "activa", teacherPick: null });
       linkStaffMemberByName(target.id, target.name);
       let teacherId = null;
       if (args.role === "Maestra") teacherId = attachTeacherRecord(target, tp);
       if (cloud.mode === "cloud" && target.uid) {
         const teacherRec = teacherId ? findRow("teachers", teacherId) : teacherRecordForUser(target.id);
-        await writeProfile(target.uid, {
-          estado: "activa", roles: [args.role], teacherPick: null,
-          ...(args.role === "Maestra" ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
-          updatedAt: nowMs(),
-        });
+        try {
+          await writeProfile(target.uid, {
+            estado: "activa", roles: [args.role], teacherPick: null,
+            ...(args.role === "Maestra" ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
+            updatedAt: nowMs(),
+          });
+        } catch {
+          // P22: la nube no aceptó la aprobación: se revierte lo local
+          // para que este equipo no mienta (antes quedaba aprobada solo
+          // aquí, sin rastro en la nube ni en los demás equipos).
+          const row = findRow("users", args.userId);
+          if (row) { row.roles = before.roles; row.status = before.status; row.teacherPick = before.teacherPick; scheduleSave(); }
+          throw new Error("No se pudo guardar la aprobación en la nube (revisa tu conexión). La solicitud sigue pendiente: inténtalo de nuevo con internet.");
+        }
       }
       return ok;
     },
@@ -3300,8 +3612,17 @@
       const target = findRow("users", args.userId);
       if (!target) throw new Error("Esa solicitud ya no existe.");
       if (target.status !== "pendiente") throw new Error("Solo se puede rechazar una cuenta pendiente de aprobación.");
+      // P22: el rechazo borra la cuenta EN LA NUBE primero; si este
+      // equipo no está conectado a la nube, el rechazo no se aplica solo
+      // en local (eso fue lo que dejó el cambio invisible en los demás
+      // equipos en la prueba de las 2:05 p. m.).
+      requireCloudForAccount(target, "el rechazo");
       if (cloud.mode === "cloud" && target.uid) {
-        await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        try {
+          await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        } catch {
+          throw new Error("No se pudo rechazar en la nube (revisa tu conexión). La solicitud sigue pendiente: inténtalo de nuevo con internet.");
+        }
         try { await cloud.fs.collection("credenciales").doc(target.username).delete(); } catch { /* noop */ }
       }
       for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
@@ -3316,7 +3637,9 @@
       }
       const target = findRow("users", args.userId);
       if (!target) throw new Error("Esa cuenta ya no existe.");
+      requireCloudForAccount(target, "el cambio de roles");
       const roles = [...new Set(args.roles)];
+      const beforeRoles = target.roles;
       if (target.status === "activa") {
         const counts = activeRoleCounts();
         const current = parseArr(target.roles);
@@ -3342,11 +3665,19 @@
         teacherRec = null;
       }
       if (cloud.mode === "cloud" && target.uid) {
-        await writeProfile(target.uid, {
-          roles,
-          ...(roles.includes("Maestra") ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
-          updatedAt: nowMs(),
-        });
+        try {
+          await writeProfile(target.uid, {
+            roles,
+            ...(roles.includes("Maestra") ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
+            updatedAt: nowMs(),
+          });
+        } catch {
+          // P22: sin nube no hay cambio de roles «a medias»: se revierte
+          // lo local y se avisa, igual que en la aprobación.
+          const row = findRow("users", args.userId);
+          if (row) { row.roles = beforeRoles; scheduleSave(); }
+          throw new Error("No se pudo guardar el cambio de roles en la nube (revisa tu conexión). Inténtalo de nuevo con internet.");
+        }
       }
       return ok;
     },
@@ -3354,6 +3685,9 @@
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
       const target = findRow("users", args.userId);
+      // P22: si la cuenta vive en la nube, la provisional se pone EN LA
+      // NUBE; caer al camino local en silencio la dejaría inservible.
+      requireCloudForAccount(target, "la contraseña provisional");
       if (cloud.mode === "cloud") {
         if (!target?.uid) throw new Error("Esa cuenta ya no existe.");
         const salt = newSalt();
@@ -3377,8 +3711,13 @@
       requireRole(info, ["Administradora"]);
       if (args.userId === info.user.id) throw new Error("No puedes eliminar tu propia cuenta.");
       const target = findRow("users", args.userId);
+      requireCloudForAccount(target, "la eliminación de la cuenta");
       if (cloud.mode === "cloud" && target?.uid) {
-        await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        try {
+          await cloud.fs.collection("usuarios").doc(target.uid).delete();
+        } catch {
+          throw new Error("No se pudo eliminar la cuenta en la nube (revisa tu conexión). Inténtalo de nuevo con internet.");
+        }
         try { await cloud.fs.collection("credenciales").doc(target.username).delete(); } catch { /* noop */ }
       }
       for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
@@ -3387,6 +3726,38 @@
       for (const m of DB.tables.staffMembers) if (m.userId === args.userId) updateRow("staffMembers", m.id, { userId: null });
       deleteRow("users", args.userId);
       return ok;
+    },
+    // P22: «Restablecer desde la nube» — la vía segura para un equipo cuya
+    // copia local divergió (datos de ejemplo viejos, conteos distintos):
+    // descarta TODOS los datos locales y adopta la nube entera. No toca
+    // la nube ni la cuenta/sesión de la persona que lo pulsa.
+    resetFromCloud: async (args) => {
+      const info = requireSession(args.token);
+      if (!cloudConfigured() || !cloud.fs) {
+        throw new Error("Este equipo no tiene la nube configurada: no hay copia en la nube que adoptar.");
+      }
+      if (cloud.mode !== "cloud" || !cloud.sessionActiva) {
+        const resumed = info.user.uid ? await resumeCloudSession(info.user, info.role) : false;
+        if (!resumed || !cloud.sessionActiva) {
+          throw new Error("No se pudo conectar con la nube en este equipo. Revisa tu conexión, vuelve a entrar con tu cuenta e inténtalo de nuevo.");
+        }
+      }
+      const KEEP = new Set(["users", "sessions", "recoveryCodes", "failedLogins", "settings"]);
+      for (const t of TABLES) {
+        if (KEEP.has(t)) continue;
+        DB.tables[t] = [];
+        DB.seq[t] = 0;
+      }
+      DB.tombstones = [];
+      dirty.clear();
+      setSetting("cloud_synced_once", "1");
+      dirty.delete("settings:general"); // el restablecer no empuja nada
+      scheduleSave();
+      const teacherRec = teacherRecordForUser(info.user.id);
+      await pullAll(info.role, teacherRec);
+      subscribeCloud(info.role, teacherRec);
+      notifyUiRefresh();
+      return { students: DB.tables.students.length, teachers: DB.tables.teachers.length };
     },
   });
 
