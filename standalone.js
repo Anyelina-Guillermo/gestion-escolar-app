@@ -243,6 +243,42 @@
     dirty.add("settings:general"); scheduleSave(); schedulePush();
   }
 
+  // Historial de precios de Cobros (P13): cada mes se debe a los precios
+  // vigentes el día 1 de ese mes. «price_history» (JSON en settings)
+  // guarda cada cambio con el primer mes al que aplica; un cambio rige
+  // desde el mes siguiente (o este mes si se guarda el día 1) y NUNCA
+  // re-precia meses anteriores. Sin historial, la base es el precio
+  // actual desde el inicio de Cobros.
+  function parsePriceHistory(settingsMap) {
+    const cuota = Number(settingsMap["cuota"] ?? "3000") || 3000;
+    const mora = Number(settingsMap["mora"] ?? "200") || 200;
+    const base = [{ desde: settingsMap["cobros_start"] ?? "2026-10", cuota, mora }];
+    const raw = settingsMap["price_history"];
+    if (!raw) return base;
+    try {
+      const v = JSON.parse(raw);
+      if (!Array.isArray(v)) return base;
+      const pts = v.filter((p) => p && typeof p === "object" && typeof p.desde === "string"
+        && /^\d{4}-\d{2}$/.test(p.desde) && Number.isFinite(p.cuota) && Number.isFinite(p.mora));
+      return pts.length > 0 ? [...pts].sort((a, b) => a.desde.localeCompare(b.desde)) : base;
+    } catch { return base; }
+  }
+  function priceForMonthSA(history, year, month) {
+    const key = `${year}-${String(month).padStart(2, "0")}`;
+    let current;
+    for (const p of history) { if (p.desde <= key) current = p; else break; }
+    const chosen = current ?? history[0];
+    return chosen ? { cuota: chosen.cuota, mora: chosen.mora } : { cuota: 3000, mora: 200 };
+  }
+  function priceChangeEffectiveFrom(now = new Date()) {
+    const y = now.getFullYear();
+    const m = now.getMonth() + 1;
+    if (now.getDate() === 1) return `${y}-${String(m).padStart(2, "0")}`;
+    const nm = m === 12 ? 1 : m + 1;
+    const ny = m === 12 ? y + 1 : y;
+    return `${ny}-${String(nm).padStart(2, "0")}`;
+  }
+
   // ------------------------------------------------------------------ semilla de ejemplo
   // La MISMA semilla determinista de la versión de Muse (127 estudiantes de
   // ejemplo, 8 maestras, horario, calendario, CRM, pagos y asistencia de
@@ -339,6 +375,7 @@
     setIfAbsent("payment_concepts", JSON.stringify(["Mensualidad", "Mora", "Cafetería", "Uniformes"]));
     setIfAbsent("materials_list", JSON.stringify(["Cartulinas", "Folders", "Ega o silicón", "Sacapuntas", "Borradores", "Lápices", "Resmas de hojas de maquinilla", "Hojas de colores", "Cintas", "Pegantes", "Cinta doble cara"]));
     setIfAbsent("cobros_start", "2026-10");
+    setIfAbsent("price_history", JSON.stringify([{ desde: "2026-10", cuota: 3000, mora: 200 }]));
     setIfAbsent("example_mode", "1");
     // Asignaciones REALES (2026-11-28): reemplazo único y persistente en
     // bases ya existentes (bandera teachers_real_v1: corre una sola vez).
@@ -1174,6 +1211,7 @@
         concepts: parseArr(settingsMap["payment_concepts"] ?? "[]"),
         materialsList: parseArr(settingsMap["materials_list"] ?? "[]"),
         cobrosStart: settingsMap["cobros_start"] ?? "2026-10",
+        priceHistory: parsePriceHistory(settingsMap),
       },
       students: studentsOut,
       teachers: visibleTeachers,
@@ -1622,7 +1660,10 @@
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora"]);
       const settingsMap = getSettingsMap();
-      const cuota = Number(settingsMap["cuota"] ?? "3000") || 3000;
+      // La cuota que se cobra es la DEL MES que se paga (P13), no la actual.
+      const cuota = args.year != null && args.month != null
+        ? priceForMonthSA(parsePriceHistory(settingsMap), args.year, args.month).cuota
+        : (Number(settingsMap["cuota"] ?? "3000") || 3000);
       const hasMonthly = args.concepts.includes("Mensualidad");
       const inserted = insertRow("payments", {
         studentId: args.studentId, year: args.year, month: args.month, payDate: args.payDate,
@@ -1663,6 +1704,21 @@
     updateSettings: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
+      if (args.cuota != null || args.mora != null) {
+        // P13: el cambio queda en el historial con el primer mes al que
+        // aplica y jamás re-precia meses anteriores.
+        const settingsMap = getSettingsMap();
+        const history = parsePriceHistory(settingsMap);
+        const newCuota = args.cuota ?? (Number(settingsMap["cuota"] ?? "3000") || 3000);
+        const newMora = args.mora ?? (Number(settingsMap["mora"] ?? "200") || 200);
+        const desde = priceChangeEffectiveFrom();
+        const inForce = priceForMonthSA(history, Number(desde.slice(0, 4)), Number(desde.slice(5, 7)));
+        if (inForce.cuota !== newCuota || inForce.mora !== newMora) {
+          const next = [...history.filter((p) => p.desde !== desde), { desde, cuota: newCuota, mora: newMora }]
+            .sort((a, b) => a.desde.localeCompare(b.desde));
+          setSetting("price_history", JSON.stringify(next));
+        }
+      }
       if (args.cuota != null) setSetting("cuota", String(args.cuota));
       if (args.mora != null) setSetting("mora", String(args.mora));
       if (args.methods) setSetting("payment_methods", JSON.stringify(args.methods));
