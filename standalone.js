@@ -28,6 +28,14 @@
 //     queda en el equipo la huella de la contraseña, para seguir entrando
 //     AQUÍ sin conexión; al volver la conexión se resincroniza todo.
 //
+//   · P21 (2026-11-29): «sistema vacío» lo decide la NUBE, nunca el
+//     equipo — en un equipo nuevo con internet, si la nube ya tiene su
+//     Administradora fundadora (marca ajustes/fundacion), «Crear cuenta»
+//     jamás muestra el texto ni el camino de fundadora: el registro nace
+//     «pendiente de aprobación». Solo una nube vacía CONFIRMADA (leída y
+//     sin marca) abre ese camino; sin internet y con nube configurada no
+//     se ofrece fundadora a ciegas (la cuenta nace pendiente en local).
+//
 //   · REGENERADO con la pasada de eficiencia A1–C2 (2026-11-29): espejo
 //     fiel del servidor nuevo — Calificaciones (B3, colección
 //     «calificaciones»), freno de intentos B4 (5 fallos → 15 minutos, con
@@ -2677,7 +2685,11 @@
     ensureSeed();
     const username = String(args.username).toLowerCase();
     if (DB.tables.users.some((u) => u.username === username)) throw new Error("Ese usuario ya existe. Elige otro.");
-    const founder = DB.tables.users.length === 0;
+    // P21: la fundadora LOCAL solo nace cuando NO hay nube configurada
+    // (el sistema es este equipo). Con nube configurada pero sin poder
+    // comprobarla (sin internet al abrir), la cuenta nace «pendiente de
+    // aprobación» como todas: jamás una fundadora a ciegas.
+    const founder = DB.tables.users.length === 0 && !cloudConfigured();
     if (!founder) {
       const counts = activeRoleCounts();
       if (roleFull(counts, args.role)) throw new Error(roleFullMessage(args.role));
@@ -3014,6 +3026,22 @@
     throw new Error("Usuario o contraseña incorrectos.");
   }
 
+  // P21: ¿la nube YA tiene su fundación? Devuelve true (la marca
+  // ajustes/fundacion EXISTE), false (se leyó la nube y NO existe: nube
+  // vacía CONFIRMADA) o null (no se pudo comprobar: sin una sesión válida
+  // para leerla — p. ej. el ingreso anónimo no está habilitado — o falló
+  // la red). «Sistema vacío» SOLO se declara con el false confirmado:
+  // jamás desde el almacenamiento local de este equipo, que en un equipo
+  // nuevo está vacío aunque la nube ya tenga su Administradora fundadora.
+  async function cloudFoundationState() {
+    try {
+      if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+      if (!cloud.auth.currentUser) return null;
+      const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+      return f.exists === true;
+    } catch { return null; }
+  }
+
   // ------------------------------------------------------------------ acciones de cuentas (despacho)
   Object.assign(Actions, {
     register: async (args) => {
@@ -3023,16 +3051,28 @@
     registrationInfo: async () => {
       ensureSeed();
       if (cloud.mode === "cloud") {
-        let has = true;
-        try {
-          if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
-          const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
-          has = f.exists;
-        } catch { has = DB.tables.users.length > 0; }
+        // P21: «sistema vacío» lo decide la NUBE, nunca este equipo. Solo
+        // un false CONFIRMADO de cloudFoundationState() (la nube se leyó
+        // y no hay marca de fundación) abre el camino de cuenta fundadora.
+        // Si la fundación ya existe — o si NO se pudo comprobar — el
+        // registro sigue el camino normal: la cuenta nace «pendiente de
+        // aprobación», como todas. (Antes, un fallo de lectura caía a
+        // contar las cuentas LOCALES: en un equipo nuevo daba «sin
+        // cuentas» y se ofrecía la fundadora aunque la nube ya la tenía.)
         // Los topes se verifican al aprobar (Firestore no deja contar
         // cuentas a quien se registra); la lista de llenos va vacía aquí.
-        return { hasAccounts: has, fullRoles: [] };
+        const foundation = await cloudFoundationState();
+        return { hasAccounts: foundation !== false, fullRoles: [] };
       }
+      if (cloudConfigured()) {
+        // Hay nube configurada pero no cargó (sin internet al abrir la
+        // app): no se puede comprobar si el sistema está vacío, así que
+        // NO se ofrece el camino de fundadora desde este equipo (P21).
+        // El registro sigue el camino normal y la cuenta nace pendiente;
+        // al volver la conexión se vincula a la nube como pendiente.
+        return { hasAccounts: true, fullRoles: [] };
+      }
+      // Sin nube configurada el sistema ES este equipo: manda lo local.
       const counts = activeRoleCounts();
       return { hasAccounts: DB.tables.users.length > 0, fullRoles: ROLES.filter((r) => roleFull(counts, r)) };
     },
