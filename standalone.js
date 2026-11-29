@@ -48,7 +48,7 @@
   // ------------------------------------------------------------------ utilidades
   const ROLES = ["Administradora", "Directora", "Coordinadora", "Maestra"];
   const ROLE_LIMITS = { Administradora: 1, Directora: 1, Coordinadora: 3, Maestra: null };
-  const BASE_CATS = ["Exámenes", "Vacaciones/Feriado", "Evento", "Trimestre"];
+  const BASE_CATS = ["Exámenes", "Vacaciones/Feriado", "Evento", "Trimestre", "Sin docencia"];
   const JORNADA_START = 465, JORNADA_END = 1050;
   const nowMs = () => Date.now();
   const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -123,7 +123,7 @@
   // Tablas (mismas filas que el servidor). Cada fila lleva `updatedAt` (ms):
   // es la marca de la regla «el cambio más reciente gana» al sincronizar.
   const TABLES = ["users", "sessions", "teachers", "students", "attendance", "monthStatus",
-    "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents",
+    "payments", "moraPayments", "paymentApplications", "achievements", "scheduleEntries", "grades", "calendarEvents",
     "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows",
     "teacherEnrollments", "settings", "staffMembers", "failedLogins",
     // P2/P3: códigos de recuperación (SOLO huellas con sal, jamás texto
@@ -227,6 +227,20 @@
     if (!DB || typeof DB !== "object" || !DB.tables) DB = emptyDb();
     for (const t of TABLES) { if (!Array.isArray(DB.tables[t])) DB.tables[t] = []; if (typeof DB.seq[t] !== "number") DB.seq[t] = DB.tables[t].reduce((m, r) => Math.max(m, r.id ?? 0), 0); }
     if (!Array.isArray(DB.tombstones)) DB.tombstones = [];
+    // Reparación (corrección P13/P14): una versión anterior fusionaba los
+    // documentos de la colección compartida «pagos» sin distinguir el
+    // tipo, y una mora podía colarse como fila de pago sin montos
+    // (totales «RD$NaN» y líneas duplicadas). Se retiran esas filas
+    // fantasma: un pago de verdad siempre trae conceptos y montos
+    // numéricos; una mora de verdad siempre trae su mes de origen.
+    DB.tables.payments = DB.tables.payments.filter((p) => p && p.concepts != null);
+    for (const p of DB.tables.payments) {
+      p.amountMonthly = Number(p.amountMonthly) || 0;
+      p.amountMora = Number(p.amountMora) || 0;
+      p.amountExtra = Number(p.amountExtra) || 0;
+    }
+    DB.tables.moraPayments = DB.tables.moraPayments.filter((m) => m && m.originYear != null && m.originMonth != null);
+    for (const m of DB.tables.moraPayments) m.amount = Number(m.amount) || 0;
     dbReadyResolve();
   })();
 
@@ -1222,9 +1236,14 @@
         id: p.id, studentId: p.studentId, year: p.year ?? null, month: p.month ?? null, payDate: p.payDate,
         concepts: parseArr(p.concepts), uniformSub: p.uniformSub ?? null, method: p.method,
         receiptLast4: p.receiptLast4 ?? null, receiptHolder: p.receiptHolder ?? null,
-        amountMonthly: p.amountMonthly, amountMora: p.amountMora, amountExtra: p.amountExtra,
+        // Blindaje anti-NaN: los montos siempre salen como números.
+        amountMonthly: Number(p.amountMonthly) || 0, amountMora: Number(p.amountMora) || 0, amountExtra: Number(p.amountExtra) || 0,
       })),
-      moraPayments: mpRows.map((m) => ({ studentId: m.studentId, originYear: m.originYear, originMonth: m.originMonth, amount: m.amount, payDate: m.payDate })),
+      moraPayments: mpRows.map((m) => ({ studentId: m.studentId, originYear: m.originYear, originMonth: m.originMonth, amount: Number(m.amount) || 0, payDate: m.payDate })),
+      // P17: aplicación de la mensualidad de cada pago a los meses que cubre.
+      paymentApplications: canCobros ? DB.tables.paymentApplications.map((a) => ({
+        paymentId: a.paymentId, studentId: a.studentId, year: a.year, month: a.month, amount: Number(a.amount) || 0,
+      })) : [],
       achievements: visibleAch.map((a) => ({ id: a.id, studentId: a.studentId, title: a.title, description: a.description ?? null, date: a.date, createdBy: a.createdBy })),
       schedule: schedRows.map((s) => ({
         id: s.id, grade: s.grade, section: s.section, tanda: s.tanda, weekday: s.weekday,
@@ -1543,6 +1562,16 @@
     saveAttendance: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora", "Maestra"]);
+      // P20 (espejo del servidor): fin de semana y días «Sin docencia»
+      // no admiten marcas para ningún rol.
+      const dowAtt = new Date(`${args.date}T12:00:00`).getDay();
+      if (dowAtt === 0 || dowAtt === 6) {
+        throw new Error("Fin de semana: la asistencia se pasa de lunes a viernes.");
+      }
+      const noTeach = DB.tables.calendarEvents.find((e) => e.date === args.date && e.category === "Sin docencia");
+      if (noTeach) {
+        throw new Error(`Sin docencia — ${noTeach.title}: ese día no se pasa asistencia.`);
+      }
       let marks = args.marks;
       if (info.role === "Maestra") {
         const own = new Set(ownStudentIds(info.user.id));
@@ -1660,23 +1689,63 @@
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora"]);
       const settingsMap = getSettingsMap();
-      // La cuota que se cobra es la DEL MES que se paga (P13), no la actual.
-      const cuota = args.year != null && args.month != null
-        ? priceForMonthSA(parsePriceHistory(settingsMap), args.year, args.month).cuota
-        : (Number(settingsMap["cuota"] ?? "3000") || 3000);
+      const history = parsePriceHistory(settingsMap);
       const hasMonthly = args.concepts.includes("Mensualidad");
+      if (hasMonthly && (args.year == null || args.month == null)) {
+        throw new Error("Para cobrar la mensualidad hay que indicar el mes.");
+      }
+      // P17 (espejo del servidor): cobertura actual por mes = lo aplicado
+      // por pagos anteriores; un mes marcado Pagado está cubierto entero.
+      const appliedOf = (y, m) => {
+        const cuotaM = priceForMonthSA(history, y, m).cuota;
+        const ms = DB.tables.monthStatus.find((r) => r.studentId === args.studentId && r.year === y && r.month === m);
+        if (ms?.status === "Pagado") return cuotaM;
+        const sum = DB.tables.paymentApplications
+          .filter((a) => a.studentId === args.studentId && a.year === y && a.month === m)
+          .reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+        return Math.min(cuotaM, sum);
+      };
+      let monthlyMoney = 0;
+      if (hasMonthly) {
+        const cuotaTarget = priceForMonthSA(history, args.year, args.month).cuota;
+        // Bloqueo de doble cobro de la mensualidad de un mes ya pagado.
+        if (appliedOf(args.year, args.month) >= cuotaTarget && cuotaTarget > 0) {
+          throw new Error("La mensualidad de ese mes ya está pagada: no se puede cobrar dos veces. Otros conceptos sí se pueden cobrar.");
+        }
+        monthlyMoney = args.amountMonthly ?? cuotaTarget;
+        if (monthlyMoney <= 0) throw new Error("Escribe el monto de la mensualidad.");
+      }
       const inserted = insertRow("payments", {
         studentId: args.studentId, year: args.year, month: args.month, payDate: args.payDate,
         concepts: JSON.stringify(args.concepts), uniformSub: args.uniformSub ?? null, method: args.method,
         receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
-        amountMonthly: hasMonthly ? cuota : 0, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
+        amountMonthly: monthlyMoney, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
         note: null, createdAt: nowMs(),
       });
       const paymentId = inserted.id;
-      if (hasMonthly && args.year != null && args.month != null) {
-        const existing = DB.tables.monthStatus.find((m) => m.studentId === args.studentId && m.year === args.year && m.month === args.month);
-        if (existing) updateRow("monthStatus", existing.id, { status: "Pagado", payDate: args.payDate });
-        else insertRow("monthStatus", { studentId: args.studentId, year: args.year, month: args.month, status: "Pagado", payDate: args.payDate, moraFrom: null, moraTo: null });
+      if (hasMonthly) {
+        // Aplicación por meses: primero lo más antiguo que se deba y el
+        // excedente hacia los meses siguientes, cada uno a SU cuota.
+        const [csY = 2026, csM = 10] = String(settingsMap["cobros_start"] ?? "2026-10").split("-").map(Number);
+        let remaining = monthlyMoney;
+        let y = csY; let m = csM; let guard = 0;
+        while (remaining > 0 && guard < 48) {
+          guard += 1;
+          const cuotaM = priceForMonthSA(history, y, m).cuota;
+          const due = cuotaM - appliedOf(y, m);
+          if (due > 0) {
+            const put = Math.min(remaining, due);
+            insertRow("paymentApplications", { paymentId, studentId: args.studentId, year: y, month: m, amount: put });
+            remaining -= put;
+            if (put >= due) {
+              const existing = DB.tables.monthStatus.find((r) => r.studentId === args.studentId && r.year === y && r.month === m);
+              if (existing) updateRow("monthStatus", existing.id, { status: "Pagado", payDate: args.payDate });
+              else insertRow("monthStatus", { studentId: args.studentId, year: y, month: m, status: "Pagado", payDate: args.payDate, moraFrom: null, moraTo: null });
+            }
+          }
+          m += 1;
+          if (m > 12) { m = 1; y += 1; }
+        }
       }
       let remaining = args.amountMora ?? 0;
       for (const pm of args.pendingMora ?? []) {
@@ -1822,15 +1891,52 @@
     saveEvent: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
-      const values = { title: args.title, date: args.date, time: args.time ?? null, category: args.category };
-      if (args.id) { updateRow("calendarEvents", args.id, values); return { id: args.id }; }
+      // P20 (espejo del servidor): la categoría «Sin docencia» marca un
+      // día completo sin clases — sin hora, y el cambio queda en el
+      // historial; el nombre de la actividad es el motivo.
+      const values = {
+        title: args.title, date: args.date,
+        time: args.category === "Sin docencia" ? null : args.time ?? null,
+        category: args.category,
+      };
+      const roleName = info.role;
+      if (args.id) {
+        const prev = findRow("calendarEvents", args.id);
+        updateRow("calendarEvents", args.id, values);
+        if (prev && (prev.category === "Sin docencia" || values.category === "Sin docencia")) {
+          writeHistory([{
+            studentName: "Calendario académico",
+            action: values.category === "Sin docencia"
+              ? `Día sin docencia actualizado: «${values.title}» el ${values.date}`
+              : `Día sin docencia retirado al editar: «${prev.title}» el ${prev.date} — el día vuelve a ser lectivo`,
+            fromGroup: null, toGroup: null, roleName, date: todayISO(),
+          }]);
+        }
+        return { id: args.id };
+      }
       const row = insertRow("calendarEvents", values);
+      if (values.category === "Sin docencia") {
+        writeHistory([{
+          studentName: "Calendario académico",
+          action: `Día sin docencia marcado: «${values.title}» el ${values.date}`,
+          fromGroup: null, toGroup: null, roleName, date: todayISO(),
+        }]);
+      }
       return { id: row.id };
     },
     deleteEvent: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const prev = findRow("calendarEvents", args.id);
       deleteRow("calendarEvents", args.id);
+      if (prev && prev.category === "Sin docencia") {
+        writeHistory([{
+          studentName: "Calendario académico",
+          action: `Día sin docencia retirado: «${prev.title}» el ${prev.date} — el día vuelve a ser lectivo`,
+          fromGroup: null, toGroup: null,
+          roleName: info.role, date: todayISO(),
+        }]);
+      }
       return ok;
     },
     saveCategory: async (args) => {
@@ -2242,6 +2348,8 @@
     { table: "monthStatus", col: "cobros", docId: (r) => `${r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r) }) },
     { table: "payments", col: "pagos", docId: (r) => `p${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
     { table: "moraPayments", col: "pagos", docId: (r) => `m${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
+    // P17: aplicaciones de mensualidad por mes, en su propia colección.
+    { table: "paymentApplications", col: "aplicaciones", docId: (r) => `a${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "achievements", col: "logros", docId: (r) => String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "scheduleEntries", col: "horarios", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
     { table: "grades", col: "calificaciones", docId: (r) => `${r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
@@ -2268,6 +2376,15 @@
 
   // Fusiona un documento de la nube en la tabla local: gana el updatedAt mayor.
   function mergeRemoteDoc(map, docId, data) {
+    // Corrección P13/P14 (NaN y duplicados): la colección «pagos» guarda
+    // DOS tipos de documento (pagos y moras, distinguidos por `tipo` y
+    // por el prefijo del id). Sin este filtro, una mora se fusionaba en
+    // la tabla de pagos como una fila sin montos (totales «RD$NaN» y
+    // líneas de pago fantasma/duplicadas) y viceversa.
+    if (map.table === "payments" && data.tipo != null && data.tipo !== "pago") return false;
+    if (map.table === "moraPayments" && data.tipo != null && data.tipo !== "mora") return false;
+    if (map.table === "payments" && !String(docId).startsWith("p")) return false;
+    if (map.table === "moraPayments" && !String(docId).startsWith("m")) return false;
     const rows = DB.tables[map.table];
     const { grupoKey, tipo, _deleted, ...fields } = data;
     void grupoKey; void tipo;
@@ -2333,11 +2450,11 @@
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
     for (const map of CLOUD_MAP) {
-      if (role === "Coordinadora" && ["estudiantes", "asistencia", "cobros", "pagos", "materiales", "importaciones"].includes(map.col)) {
+      if (role === "Coordinadora" && ["estudiantes", "asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones"].includes(map.col)) {
         if (map.col === "estudiantes") jobs.push(pullCollection(map, null).catch(() => {}));
         continue;
       }
-      if (role === "Maestra" && ["cobros", "pagos", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
+      if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
       jobs.push(pullCollection(map, myGroups).catch(() => {}));
     }
@@ -2407,8 +2524,8 @@
     }
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     for (const map of CLOUD_MAP) {
-      if (role === "Maestra" && ["cobros", "pagos", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
-      if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "materiales", "importaciones", "personal"].includes(map.col)) continue;
+      if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
+      if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
       let q = cloud.fs.collection(map.col);
       if (map.table === "reminderAcks") {
@@ -2534,6 +2651,24 @@
     // sube lo pendiente (en conflicto gana el cambio más reciente).
     if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
       void afterLoginSync(cloud.lastUser, cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0]);
+    }
+  });
+  // P18: respaldo del tiempo real — los oyentes de Firestore avisan al
+  // instante; si alguno falló (red parpadeante, equipo dormido), esta
+  // bajada periódica y el regreso a primer plano ponen el equipo al día
+  // SIN recargar la página. La fusión nunca pisa un formulario abierto:
+  // solo actualiza los datos guardados (gana el cambio más reciente).
+  setInterval(() => {
+    if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser && navigator.onLine) {
+      const role = cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0];
+      void pullAll(role, teacherRecordForUser(cloud.lastUser.id)).catch(() => {});
+    }
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
+      const role = cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0];
+      void pullAll(role, teacherRecordForUser(cloud.lastUser.id)).catch(() => {});
     }
   });
 
