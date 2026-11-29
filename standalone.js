@@ -1626,6 +1626,13 @@
       if (marks.length === 0) return { saved: 0 };
       for (const m of marks) {
         const existing = DB.tables.attendance.find((a) => a.studentId === m.studentId && a.date === args.date);
+        // P27 (espejo del servidor): status null = desmarcar — la marca
+        // se BORRA (con su tumba de sincronización, para que desaparezca
+        // también de la nube y de los demás equipos).
+        if (m.status == null) {
+          if (existing) deleteRow("attendance", existing.id);
+          continue;
+        }
         if (existing) updateRow("attendance", existing.id, { status: m.status });
         else insertRow("attendance", { studentId: m.studentId, date: args.date, status: m.status });
       }
@@ -1871,9 +1878,43 @@
         const oldName = old?.name;
         updateRow("teachers", args.id, values);
         if (oldName && oldName !== args.name) {
+          // P25 (espejo del servidor): corregir el nombre es corregir
+          // ESTA ficha — se propaga a Horarios, a los conteos de
+          // matrícula inicial y, si ya tiene cuenta, al nombre de SU
+          // cuenta local y de su ficha en la nube (sigue vinculada a
+          // esta misma ficha). Nada se crea ni se duplica. El cambio
+          // queda en el Historial.
           for (const e of DB.tables.scheduleEntries) {
             if (e.teacherName === oldName) updateRow("scheduleEntries", e.id, { teacherName: args.name });
           }
+          // Los conteos se nombran en la nube por el nombre de la
+          // maestra (docId «nombre__tanda»): la fila vieja se retira
+          // (su documento queda marcado borrado) y nace la misma fila
+          // con el nombre nuevo — no queda un conteo fantasma del
+          // nombre anterior en ningún equipo.
+          for (const e of [...DB.tables.teacherEnrollments]) {
+            if (e.teacherName === oldName) {
+              const { tanda, boys, girls } = e;
+              deleteRow("teacherEnrollments", e.id);
+              insertRow("teacherEnrollments", { teacherName: args.name, tanda, boys, girls });
+            }
+          }
+          if (old?.userId) {
+            const linked = findRow("users", old.userId);
+            if (linked) {
+              updateRow("users", linked.id, { name: args.name });
+              if (linked.uid && cloud.mode === "cloud") {
+                try { await writeProfile(linked.uid, { nombre: args.name, updatedAt: nowMs() }); } catch { /* sin red: el nombre local ya quedó corregido */ }
+              }
+            }
+          }
+          writeHistory([{
+            studentName: args.name,
+            action: "Cambio de nombre de maestra",
+            fromGroup: oldName, toGroup: args.name,
+            roleName: `${info.role} · ${info.user.name}`,
+            date: todayISO(),
+          }]);
         }
         void cloud.syncTeacherProfileGrupos(args.id);
         return { id: args.id };
