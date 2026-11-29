@@ -150,10 +150,21 @@
     return { tables, seq, tombstones: [] };
   }
   function nextId(table) { DB.seq[table] = (DB.seq[table] ?? 0) + 1; return DB.seq[table]; }
+  // C-2 (consolidación 29-11-2026): identidad UNIVERSAL. El id numérico
+  // es solo local (cada equipo numera por su cuenta: el «5» de un equipo
+  // no es el «5» de otro) y usarlo como docId en la nube hacía que dos
+  // equipos se PISARAN el mismo documento — la raíz del «21 vs 18» del
+  // Punto 22. Estas tablas llevan además un `uid` (UUID) que SÍ es su
+  // identidad en la nube: el docId pasa a ser el uid y dos registros
+  // distintos jamás comparten documento. Las tablas de clave natural
+  // compuesta (asistencia, notas, cobros por mes, materiales,
+  // entendidos, conteos) no lo necesitan: su clave ya es universal.
+  const UID_TABLES = new Set(["teachers", "students", "achievements", "scheduleEntries", "calendarEvents", "crmProspects", "importRows", "staffMembers", "payments", "moraPayments", "paymentApplications"]);
   function insertRow(table, row) {
     if (row.id == null) row.id = nextId(table);
     else DB.seq[table] = Math.max(DB.seq[table] ?? 0, row.id);
     if (row.updatedAt == null) row.updatedAt = nowMs();
+    if (UID_TABLES.has(table) && row.uid == null) row.uid = crypto.randomUUID();
     DB.tables[table].push(row);
     markDirty(table, row.id);
     return row;
@@ -1768,6 +1779,23 @@
         monthlyMoney = args.amountMonthly ?? cuotaTarget;
         if (monthlyMoney <= 0) throw new Error("Escribe el monto de la mensualidad.");
       }
+      // M-2 (consolidación 29-11-2026): guarda contra el pago GEMELO
+      // idéntico — el mismo envío dos veces (doble toque, reintento)
+      // no cobra dos veces: si ya existe un pago con el mismo
+      // estudiante, fecha, conceptos, montos, método y recibo creado
+      // hace menos de 2 minutos, se devuelve ESE pago y no se crea otro.
+      const twin = DB.tables.payments.find((p) => p.studentId === args.studentId
+        && p.payDate === args.payDate
+        && p.concepts === JSON.stringify(args.concepts)
+        && (p.uniformSub ?? null) === (args.uniformSub ?? null)
+        && p.method === args.method
+        && (p.receiptLast4 ?? null) === (args.receiptLast4 ?? null)
+        && (p.receiptHolder ?? null) === (args.receiptHolder ?? null)
+        && p.amountMonthly === monthlyMoney
+        && p.amountMora === (args.amountMora ?? 0)
+        && p.amountExtra === (args.amountExtra ?? 0)
+        && Math.abs(nowMs() - (p.createdAt ?? 0)) < 120000);
+      if (twin) return { paymentId: twin.id };
       const inserted = insertRow("payments", {
         studentId: args.studentId, year: args.year, month: args.month, payDate: args.payDate,
         concepts: JSON.stringify(args.concepts), uniformSub: args.uniformSub ?? null, method: args.method,
@@ -1925,7 +1953,17 @@
     deleteTeacher: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
+      const t = findRow("teachers", args.id);
       deleteRow("teachers", args.id);
+      // PUNTO 28: eliminar una ficha (p. ej. una predeterminada que nunca
+      // se vinculó) queda registrado en el Historial.
+      if (t) {
+        writeHistory([{
+          studentName: t.name, action: "Ficha de maestra eliminada",
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+        }]);
+      }
       return ok;
     },
     setEnrollment: async (args) => {
@@ -2213,7 +2251,13 @@
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
       const tables = {};
-      const put = (name, rows) => { tables[name] = rows.map((r) => { const { updatedAt, ...rest } = r; void updatedAt; return rest; }); };
+      // C-4 / formato v2 (consolidación 29-11-2026): el respaldo conserva
+      // el `updatedAt` de cada fila (la restauración lo usa para NO
+      // re-subir a la nube lo que la nube ya tiene igual) e incluye las
+      // APLICACIONES de mensualidad (P17): sin ellas, restaurar perdía el
+      // reparto por meses de los pagos adelantados y un mes pagado por
+      // adelantado volvía a nacer debiendo. Los entendidos (P3) ya iban.
+      const put = (name, rows) => { tables[name] = rows.map((r) => ({ ...r })); };
       put("users", DB.tables.users.map((u) => {
         const { passwordHash, salt, uid, ...rest } = u;
         void passwordHash; void salt; void uid;
@@ -2222,10 +2266,10 @@
       // El respaldo NUNCA incluye los códigos de recuperación (P2): solo
       // viajan sus huellas entre equipos por «credenciales», jamás en el
       // .json. Los entendidos (P3) sí, como cualquier otro dato.
-      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"]) {
+      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "paymentApplications", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"]) {
         put(t, DB.tables[t]);
       }
-      return { version: 1, exportedAt: nowMs(), tables };
+      return { version: 2, exportedAt: nowMs(), tables };
     },
     restoreBackup: async (args) => {
       const info = requireSession(args.token);
@@ -2254,7 +2298,7 @@
           if (match) {
             const { id, ...fields } = safe;
             void id;
-            Object.assign(match, fields); match.updatedAt = nowMs(); markDirty("users", match.id);
+            Object.assign(match, fields); match.updatedAt = nowMs();
           } else if (cloud.mode !== "cloud") {
             const freshSalt = newSalt();
             const unusable = await hashPassword(crypto.randomUUID(), freshSalt);
@@ -2263,31 +2307,100 @@
           restored += 1;
         }
       }
-      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"];
+      // C-4: paymentApplications (P17) y reminderAcks (P3) se restauran
+      // como cualquier otra tabla; calendarEvents también (se exportaba
+      // pero la restauración lo saltaba: las actividades se perdían).
+      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "paymentApplications", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"];
+      const restoredTables = [];
       for (const name of known) {
         const rows = args.tables[name];
         if (!rows) continue;
-        if (name === "studentMaterials") {
-          DB.tables.studentMaterials = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
-          dirty.add("studentMaterials:all");
-        } else if (name === "calendarCategories") {
-          DB.tables.calendarCategories = rows.map((r) => ({ name: r.name, updatedAt: nowMs() }));
-          dirty.add("calendarCategories:all");
-        } else if (name === "settings") {
-          DB.tables.settings = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
-          dirty.add("settings:general");
-        } else if (name === "failedLogins") {
-          DB.tables.failedLogins = rows.map((r) => ({ ...r, updatedAt: nowMs() }));
+        // Restaurar SIN re-subir (consolidación 29-11-2026): el reemplazo
+        // es DIRECTO sobre la tabla — sin deleteRow/insertRow, que
+        // creaban una tumba por fila vieja y marcaban CADA fila
+        // restaurada como pendiente de subida (la auditoría en vivo vio
+        // «Sin subir (4535)» drenando a 1–2 por segundo y quemando la
+        // cuota gratuita de la nube). Cada fila conserva el `updatedAt`
+        // que trae el respaldo: es la marca que permite distinguir lo
+        // que la nube ya tiene igual de lo que de verdad cambió.
+        if (name === "calendarCategories") {
+          DB.tables.calendarCategories = rows.map((r) => ({ name: r.name, updatedAt: r.updatedAt ?? nowMs() }));
         } else {
-          for (const r of [...DB.tables[name]]) deleteRow(name, r.id);
-          DB.tables[name] = [];
-          for (const r of rows) insertRow(name, { ...r, updatedAt: nowMs() });
+          DB.tables[name] = rows.map((r) => ({ ...r, updatedAt: r.updatedAt ?? nowMs() }));
+          let maxId = 0;
+          for (const r of DB.tables[name]) if (typeof r.id === "number" && r.id > maxId) maxId = r.id;
+          if (maxId > (DB.seq[name] ?? 0)) DB.seq[name] = maxId;
         }
+        restoredTables.push(name);
         restored += rows.length;
       }
       if (restored === 0) throw new Error("Ese archivo no trae datos del colegio para restaurar.");
+      // Reconciliación con la nube: solo entra en la cola de subida lo
+      // REALMENTE distinto — la fila restaurada que la nube no tiene, o
+      // cuya marca es más nueva que la del documento de la nube. Lo que
+      // la nube ya tiene igual (el caso normal: el respaldo se exportó
+      // de este mismo sistema) NO se re-sube; lo que la nube tiene más
+      // nuevo lo traerá la próxima bajada, como siempre (gana el más
+      // reciente). Sin nube activa, la cola queda limpia.
+      if (cloud.mode === "cloud" && cloud.fs && cloud.sessionActiva) {
+        const hadStamps = Number(args.version ?? 1) >= 2;
+        for (const map of CLOUD_MAP) {
+          if (!restoredTables.includes(map.table)) continue;
+          try {
+            let q = cloud.fs.collection(map.col);
+            if (map.table === "reminderAcks") {
+              const me = cloud.lastUser?.username;
+              if (!me) continue;
+              q = q.where("username", "==", me);
+            }
+            const snap = await q.get();
+            const cloudDocs = new Map(snap.docs.map((d) => [d.id, d.data()]));
+            for (const row of DB.tables[map.table]) {
+              const key = map.table === "studentMaterials" ? `studentMaterials:${row.studentId}` : `${map.table}:${row.id}`;
+              const doc = cloudDocs.get(map.docId(row));
+              if (!doc) { dirty.add(key); continue; }
+              if (hadStamps) {
+                if ((row.updatedAt ?? 0) > (doc.updatedAt ?? 0)) dirty.add(key);
+              } else {
+                // Respaldo v1 (sin marcas): se compara el CONTENIDO. Si
+                // es el mismo, la fila adopta la marca de la nube y no
+                // se re-sube; si difiere, la restauración manda y sube.
+                const { updatedAt, grupoKey, tipo, _deleted, ...docFields } = doc;
+                void updatedAt; void grupoKey; void tipo; void _deleted;
+                if (JSON.stringify(map.fields(row)) === JSON.stringify(docFields)) {
+                  row.updatedAt = doc.updatedAt ?? row.updatedAt;
+                } else {
+                  dirty.add(key);
+                }
+              }
+            }
+          } catch { /* sin red o sin permiso en una colección: esa tabla se reconcilia en la próxima bajada */ }
+        }
+        if (restoredTables.includes("settings")) {
+          try {
+            const snap = await cloud.fs.collection("ajustes").doc("general").get();
+            const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
+            const localUpdated = DB.tables.settings.reduce((m, r) => Math.max(m, r.updatedAt ?? 0), 0);
+            if (localUpdated > remoteUpdated) dirty.add("settings:general");
+          } catch { /* sin red: no se marca nada */ }
+        }
+        if (restoredTables.includes("calendarCategories")) {
+          try {
+            const snap = await cloud.fs.collection("categorias").doc("lista").get();
+            const remoteNames = snap?.exists ? (snap.data().names ?? []) : [];
+            const localNames = DB.tables.calendarCategories.map((c) => c.name);
+            if (JSON.stringify([...localNames].sort()) !== JSON.stringify([...remoteNames].sort())) dirty.add("calendarCategories:all");
+          } catch { /* sin red: no se marca nada */ }
+        }
+      }
+      const isV1 = args.version == null || Number(args.version) < 2 || !args.tables["paymentApplications"];
       scheduleSave(); schedulePush();
-      return ok;
+      return {
+        ok: true,
+        warning: isV1
+          ? "Este respaldo es de la versión anterior: no trae el reparto por meses de los pagos adelantados (P17), así que esos meses pueden verse como si faltara aplicar el pago. Todo lo demás se restauró."
+          : null,
+      };
     },
   };
 
@@ -2446,19 +2559,19 @@
     return s ? grupoKeyOf(s) : "";
   }
   const CLOUD_MAP = [
-    { table: "teachers", col: "maestras", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "students", col: "estudiantes", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "teachers", col: "maestras", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "students", col: "estudiantes", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
     { table: "attendance", col: "asistencia", docId: (r) => `${r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "monthStatus", col: "cobros", docId: (r) => `${r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "payments", col: "pagos", docId: (r) => `p${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
-    { table: "moraPayments", col: "pagos", docId: (r) => `m${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
+    { table: "payments", col: "pagos", docId: (r) => `p${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
+    { table: "moraPayments", col: "pagos", docId: (r) => `m${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
     // P17: aplicaciones de mensualidad por mes, en su propia colección.
-    { table: "paymentApplications", col: "aplicaciones", docId: (r) => `a${r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "achievements", col: "logros", docId: (r) => String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
-    { table: "scheduleEntries", col: "horarios", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "paymentApplications", col: "aplicaciones", docId: (r) => `a${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "achievements", col: "logros", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "scheduleEntries", col: "horarios", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
     { table: "grades", col: "calificaciones", docId: (r) => `${r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
-    { table: "calendarEvents", col: "calendario", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "crmProspects", col: "prospectos", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "calendarEvents", col: "calendario", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "crmProspects", col: "prospectos", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "studentMaterials", col: "materiales", docId: (r) => String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
     // P6: el historial lleva su grupoKey (del grupo destino, o del de
     // origen si no hay destino) para que las reglas de la nube lo acoten
@@ -2467,9 +2580,9 @@
     // P3: entendidos por persona (docId «usuario__evento»): cada quien
     // sincroniza SOLO los suyos; las reglas lo exigen igual.
     { table: "reminderAcks", col: "entendidos", docId: (r) => `${r.username}__${r.eventId}`, keyOf: (r) => `${r.username}|${r.eventId}`, findBy: (rows, d) => rows.find((r) => r.username === d.username && r.eventId === d.eventId), fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "importRows", col: "importaciones", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "importRows", col: "importaciones", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "teacherEnrollments", col: "matriculas", docId: (r) => `${r.teacherName}__${r.tanda}`, keyOf: (r) => `${r.teacherName}|${r.tanda}`, findBy: (rows, d) => rows.find((r) => r.teacherName === d.teacherName && r.tanda === d.tanda), fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "staffMembers", col: "personal", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "staffMembers", col: "personal", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
   ];
   function stripLocal(r) {
     const { updatedAt, ...rest } = r;
@@ -2495,9 +2608,17 @@
     const remoteUpdated = typeof data.updatedAt === "number" ? data.updatedAt : 0;
     let local = null;
     if (map.findBy) local = map.findBy(rows, fields) ?? null;
-    else if (map.table === "payments") local = rows.find((r) => `p${r.id}` === docId) ?? null;
-    else if (map.table === "moraPayments") local = rows.find((r) => `m${r.id}` === docId) ?? null;
-    else local = rows.find((r) => String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    // C-2: la identidad en la nube es el uid. Se busca primero por uid y
+    // luego por el docId calculado (uid, o el legado numérico en filas
+    // aún sin uid). El legado por número SOLO casa con filas que todavía
+    // no tienen uid: casar por número con una fila que ya tiene OTRO uid
+    // pisaría un registro distinto con este — eso era el bug C-2.
+    if (!local && fields.uid) local = rows.find((r) => r.uid === fields.uid) ?? null;
+    if (!local) local = rows.find((r) => map.docId(r) === docId) ?? null;
+    if (!local) local = rows.find((r) => !r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    // Adopción: la fila local sin uid que casó con un documento con uid
+    // pasa a llevar ESA identidad en adelante.
+    if (local && !local.uid && fields.uid) { local.uid = fields.uid; scheduleSave(); }
     if (_deleted) {
       if (local && (local.updatedAt ?? 0) <= remoteUpdated) {
         const i = rows.indexOf(local);
@@ -2522,6 +2643,11 @@
       row.id = nextId(map.table);
       if (fields.id != null && map.table !== "studentMaterials") row.id = fields.id;
     }
+    // C-2: si el id numérico del equipo de origen ya lo usa OTRA fila
+    // local (un registro distinto), la copia recibe un id local libre:
+    // el registro no se pierde ni pisa al otro; su identidad en la nube
+    // sigue siendo su uid.
+    if (typeof row.id === "number" && rows.some((r) => r.id === row.id)) row.id = nextId(map.table);
     rows.push(row);
     if (typeof row.id === "number") DB.seq[map.table] = Math.max(DB.seq[map.table] ?? 0, row.id);
     scheduleSave();
@@ -2530,6 +2656,15 @@
   function notifyUiRefresh() {
     try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
   }
+  // C-6 (consolidación 29-11-2026): marcas de agua de bajada por
+  // colección — SOLO de este equipo (localStorage; jamás se sincronizan:
+  // son el «hasta dónde ya bajé» de ESTE aparato). Con marca, la bajada
+  // pide solo lo cambiado desde entonces, con 60 s de solape por los
+  // relojes distintos entre equipos. Un equipo al día ya no re-lee el
+  // colegio entero en cada bajada ni en cada refresco de 30 s.
+  let pullWm = {};
+  try { pullWm = JSON.parse(localStorage.getItem("mge_pullwm_v1") ?? "{}") ?? {}; } catch { pullWm = {}; }
+  function savePullWm() { try { localStorage.setItem("mge_pullwm_v1", JSON.stringify(pullWm)); } catch { /* sin almacenamiento: se baja completo */ } }
   async function pullCollection(map, myGroups) {
     if (cloud.mode !== "cloud" || !cloud.fs) return null;
     let q = cloud.fs.collection(map.col);
@@ -2544,10 +2679,26 @@
       if (myGroups.length === 0) return null;
       q = q.where("grupoKey", "in", myGroups.slice(0, 30));
     }
+    // Incremental SOLO cuando: el equipo ya adoptó la nube una vez (la
+    // primera bajada es siempre completa: sustituye al ejemplo), la
+    // consulta no va acotada por grupos (Firestore pediría un índice
+    // compuesto al mezclar «in» con «>») y no es la colección personal
+    // de entendidos. Los documentos marcados borrados también llevan
+    // updatedAt: los borrados llegan igual por esta vía.
+    const wm = (!myGroups && map.table !== "reminderAcks" && getSettingsMap()["cloud_synced_once"] === "1")
+      ? (pullWm[map.col] ?? 0) : 0;
+    if (wm > 0) q = q.where("updatedAt", ">", wm - 60000);
     const snap = await q.get();
     let changed = false;
     const seen = new Set();
-    for (const d of snap.docs) { seen.add(d.id); if (mergeRemoteDoc(map, d.id, d.data())) changed = true; }
+    let maxSeen = wm;
+    for (const d of snap.docs) {
+      seen.add(d.id);
+      const data = d.data();
+      if (typeof data?.updatedAt === "number" && data.updatedAt > maxSeen) maxSeen = data.updatedAt;
+      if (mergeRemoteDoc(map, d.id, data)) changed = true;
+    }
+    if (maxSeen > (pullWm[map.col] ?? 0)) { pullWm[map.col] = maxSeen; savePullWm(); }
     if (changed) notifyUiRefresh();
     return seen;
   }
@@ -2692,6 +2843,14 @@
     }
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     for (const map of CLOUD_MAP) {
+      // C-6: las colecciones HISTÓRICAS grandes (asistencia,
+      // calificaciones, pagos y sus aplicaciones, historial) ya no
+      // mantienen oyente permanente: su escucha inicial re-leía el año
+      // entero de documentos y era la mayor quema de la cuota gratuita
+      // (50 mil lecturas/día de Spark). Se ponen al día con la bajada
+      // incremental — al entrar, cada 30 s y al volver a primer plano —
+      // y las demás colecciones conservan su oyente en vivo.
+      if (["asistencia", "calificaciones", "pagos", "aplicaciones", "historial"].includes(map.col)) continue;
       if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
       if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
@@ -3110,12 +3269,21 @@
       throw new Error("No se pudo crear la cuenta. Revisa tu conexión e inténtalo de nuevo.");
     }
     const uid = cred.user.uid;
-    // ¿Fundadora? El documento ajustes/fundacion solo existe si ya hubo una
-    // primera cuenta; leerlo ya firmada con la cuenta recién creada.
+    // ¿Fundadora? M-6 (consolidación 29-11-2026): ya no basta LEER que el
+    // marcador no existe — dos equipos registrándose a la vez leían lo
+    // mismo y nacían DOS Administradoras. Ahora el marcador se RECLAMA
+    // con create(): la regla de la nube solo deja crearlo si aún no
+    // existe, así que en la carrera gana exactamente uno; el otro sigue
+    // el camino normal de «pendiente de aprobación». Las reglas aceptan
+    // la ficha fundadora cuando el marcador reclamado lleva su uid.
     let founder = false;
     try {
-      const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
-      founder = !f.exists;
+      const fRef = cloud.fs.collection("ajustes").doc("fundacion");
+      const f = await fRef.get();
+      if (!f.exists) {
+        try { await fRef.create({ uid, createdAt: nowMs() }); founder = true; }
+        catch { founder = false; /* otro equipo ganó la reclamación */ }
+      }
     } catch { founder = false; }
     const base = {
       nombre: args.name, username, estado: founder ? "activa" : "pendiente",
@@ -3133,7 +3301,8 @@
     }
     const localUser = profileToLocalUser(uid, base);
     if (founder) {
-      try { await cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }); } catch { /* noop */ }
+      // El marcador ajustes/fundacion YA quedó creado por la reclamación
+      // de arriba (create si no existe): no se vuelve a escribir aquí.
       linkStaffMemberByName(localUser.id, args.name);
       cloud.sessionUid = uid; cloud.sessionActiva = true;
       // P2: juego de códigos de la fundadora — huellas en este equipo y en
@@ -3155,6 +3324,36 @@
       await pullAll(role, teacherRec);
       subscribeCloud(role, teacherRec);
       await pushDirty();
+      // C-2: MIGRACIÓN ÚNICA de identidad (solo la Administradora, una
+      // vez por equipo, y solo cuando este equipo ya adoptó la nube
+      // alguna vez — nunca sobre los datos de ejemplo sin sincronizar):
+      // cada registro sin uid recibe el suyo, su documento LEGADO de
+      // docId numérico queda marcado borrado en la nube y el registro
+      // se sube bajo su docId-uid. Desde ahí, ningún equipo puede pisar
+      // el documento de otro por compartir número.
+      try {
+        if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
+          && !localStorage.getItem("mge_uid_migrated_v1")) {
+          let migrated = 0;
+          for (const map of CLOUD_MAP) {
+            if (!UID_TABLES.has(map.table)) continue;
+            for (const row of DB.tables[map.table]) {
+              if (row.uid) continue;
+              const legacyDocId = map.table === "payments" ? `p${row.id}`
+                : map.table === "moraPayments" ? `m${row.id}`
+                : map.table === "paymentApplications" ? `a${row.id}`
+                : String(row.id);
+              row.uid = crypto.randomUUID();
+              DB.tombstones.push({ table: map.table, id: row.id, docId: legacyDocId, updatedAt: nowMs() });
+              dirty.add(`del:${map.table}:${row.id}`);
+              markDirty(map.table, row.id);
+              migrated += 1;
+            }
+          }
+          if (migrated > 0) { scheduleSave(); await pushDirty(); }
+          localStorage.setItem("mge_uid_migrated_v1", "1");
+        }
+      } catch { /* la migración se reintenta en la próxima entrada */ }
       // P22: AUTOCURACIÓN del marcador de fundación. El marcador
       // ajustes/fundacion solo se escribía al crear la fundadora y con el
       // error tragado: si esa escritura falló una vez, la nube quedaba
@@ -3297,6 +3496,18 @@
         }
       }
     } catch { /* se cae a la migración o al error genérico */ }
+    // C-3: la clave de la app fijada tras un canje de provisional vive en
+    // la huella LOCAL de este equipo (las reglas ya no dejan escribirla
+    // en «credenciales» desde fuera de la cuenta): si la cuenta es de la
+    // nube (tiene uid) y la huella local coincide, entra «sin nube» por
+    // la misma vía que la entrada sin conexión. Las cuentas solo-locales
+    // NO pasan por aquí: siguen su camino de migración de abajo.
+    const cloudAcct = DB.tables.users.find((u) => u.username === username && u.uid) ?? null;
+    if (cloudAcct && cloudAcct.passwordHash && cloudAcct.salt
+      && (await hashPassword(args.password, cloudAcct.salt)) === cloudAcct.passwordHash) {
+      const offline = await tryOfflineLogin(args);
+      if (offline) return offline;
+    }
     // Sin conexión con la nube: respaldo local de este equipo (solo cuentas
     // que ya entraron aquí alguna vez y tienen su huella guardada).
     if (authErrorCode === "auth/network-request-failed"
@@ -3549,15 +3760,22 @@
       if (cloud.mode === "cloud") {
         if (info.sess.cloudless) {
           // Sesión con provisional o clave de la app: la clave nueva queda
-          // como clave de la app en «credenciales» (la de Firebase Auth la
-          // restablece la administradora desde la consola si hace falta).
+          // guardada en ESTE equipo (su huella local, como en el modo sin
+          // nube) y en la nube SOLO se anula la provisional. Desde el
+          // cierre C-3, las reglas de «credenciales» ya no aceptan que
+          // una sesión sin la cuenta de Firebase Auth ESCRIBA claves:
+          // nadie puede plantar credenciales en la cuenta de otra. La
+          // clave de Firebase Auth la restablece la administradora desde
+          // la consola si hace falta, como ya decía esta nota.
           const salt = newSalt();
           const hash = await hashPassword(args.newPassword, salt);
-          await cloud.fs.collection("credenciales").doc(info.user.username).set({
-            hash, salt, provHash: null, provSalt: null,
-            mustChange: false, credentialMode: "app", updatedAt: nowMs(),
-          }, { merge: true });
-          updateRow("users", info.user.id, { mustChangePassword: 0 });
+          try {
+            await cloud.fs.collection("credenciales").doc(info.user.username).set({
+              provHash: null, provSalt: null,
+              mustChange: false, credentialMode: "app", updatedAt: nowMs(),
+            }, { merge: true });
+          } catch { /* sin provisional vigente o sin red: la clave de este equipo ya quedó puesta */ }
+          updateRow("users", info.user.id, { passwordHash: hash, salt, mustChangePassword: 0 });
           return ok;
         }
         const cu = cloud.auth.currentUser;
@@ -3581,13 +3799,19 @@
       const info = requireSession(args.token);
       if (cloud.mode === "cloud") {
         if (info.sess.cloudless) {
-          const snap = await cloud.fs.collection("credenciales").doc(info.user.username).get();
-          const c = snap.exists ? snap.data() : null;
-          const okCurrent = c?.hash && c?.salt ? (await hashPassword(args.currentPassword, c.salt)) === c.hash : false;
-          if (!okCurrent) throw new Error("Tu contraseña actual no es correcta.");
+          // C-3: la clave actual puede vivir en «credenciales» (canjes
+          // anteriores al cierre) o en la huella local de este equipo
+          // (canjes desde el cierre): se acepta la que coincida. La clave
+          // nueva se guarda en este equipo; en la nube ya no se escribe.
+          const snap = await cloud.fs.collection("credenciales").doc(info.user.username).get().catch(() => null);
+          const c = snap?.exists ? snap.data() : null;
+          const cloudOk = c?.hash && c?.salt ? (await hashPassword(args.currentPassword, c.salt)) === c.hash : false;
+          const localOk = info.user.passwordHash && info.user.salt
+            ? (await hashPassword(args.currentPassword, info.user.salt)) === info.user.passwordHash : false;
+          if (!cloudOk && !localOk) throw new Error("Tu contraseña actual no es correcta.");
           const salt = newSalt();
           const hash = await hashPassword(args.newPassword, salt);
-          await cloud.fs.collection("credenciales").doc(info.user.username).set({ hash, salt, updatedAt: nowMs() }, { merge: true });
+          updateRow("users", info.user.id, { passwordHash: hash, salt });
           return ok;
         }
         const cu = cloud.auth.currentUser;
@@ -3720,6 +3944,62 @@
           throw new Error("No se pudo guardar el cambio de roles en la nube (revisa tu conexión). Inténtalo de nuevo con internet.");
         }
       }
+      writeHistory([{
+        studentName: target.name, action: "Cambio de roles de cuenta",
+        fromGroup: parseArr(beforeRoles).join(", ") || null, toGroup: roles.join(", "),
+        roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+      }]);
+      return ok;
+    },
+    renameUser: async (args) => {
+      // PUNTO 28 (consolidación 29-11-2026): la Administradora corrige el
+      // NOMBRE de cualquier cuenta — pendiente de aprobación o activa —
+      // desde «Roles y personal». Si la cuenta está vinculada a una ficha
+      // de maestra, la ficha se corrige con la MISMA propagación del P25
+      // (Horarios, conteos y la propia cuenta dicen el nombre nuevo en
+      // todas partes; nada se crea ni se duplica). Si está vinculada a
+      // una persona del personal, esa ficha también se corrige. En la
+      // nube se escribe primero el perfil, como las demás acciones de
+      // cuentas del P22. Queda en el Historial.
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const name = String(args.name ?? "").trim();
+      if (name.length < 2) throw new Error("Escribe el nombre completo.");
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa cuenta ya no existe.");
+      requireCloudForAccount(target, "el cambio de nombre");
+      const oldName = target.name;
+      if (oldName === name) return ok;
+      if (cloud.mode === "cloud" && target.uid) {
+        try { await writeProfile(target.uid, { nombre: name, updatedAt: nowMs() }); }
+        catch { throw new Error("No se pudo guardar el nombre en la nube (revisa tu conexión). Inténtalo de nuevo con internet."); }
+      }
+      updateRow("users", args.userId, { name });
+      const t = teacherRecordForUser(args.userId);
+      if (t) {
+        updateRow("teachers", t.id, { name });
+        for (const e of DB.tables.scheduleEntries) {
+          if (e.teacherName === oldName) updateRow("scheduleEntries", e.id, { teacherName: name });
+        }
+        for (const e of [...DB.tables.teacherEnrollments]) {
+          if (e.teacherName === oldName) {
+            const { tanda, boys, girls } = e;
+            deleteRow("teacherEnrollments", e.id);
+            insertRow("teacherEnrollments", { teacherName: name, tanda, boys, girls });
+          }
+        }
+        void cloud.syncTeacherProfileGrupos(t.id);
+      }
+      for (const m of DB.tables.staffMembers) {
+        if (m.userId === args.userId && m.name !== name) updateRow("staffMembers", m.id, { name });
+      }
+      writeHistory([{
+        studentName: name,
+        action: t ? "Cambio de nombre de maestra" : "Cambio de nombre de cuenta",
+        fromGroup: oldName, toGroup: name,
+        roleName: `${info.role} · ${info.user.name}`,
+        date: todayISO(),
+      }]);
       return ok;
     },
     setProvisionalPassword: async (args) => {
@@ -3766,6 +4046,15 @@
       if (t) updateRow("teachers", t.id, { userId: null });
       for (const m of DB.tables.staffMembers) if (m.userId === args.userId) updateRow("staffMembers", m.id, { userId: null });
       deleteRow("users", args.userId);
+      // PUNTO 28: la eliminación queda en el Historial. La ficha de la
+      // maestra NO se borra: queda «esperando vinculación», como siempre.
+      if (target) {
+        writeHistory([{
+          studentName: target.name, action: "Cuenta eliminada",
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+        }]);
+      }
       return ok;
     },
     // P22: «Restablecer desde la nube» — la vía segura para un equipo cuya
