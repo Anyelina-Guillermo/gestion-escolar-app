@@ -125,7 +125,10 @@
   const TABLES = ["users", "sessions", "teachers", "students", "attendance", "monthStatus",
     "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents",
     "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows",
-    "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
+    "teacherEnrollments", "settings", "staffMembers", "failedLogins",
+    // P2/P3: códigos de recuperación (SOLO huellas con sal, jamás texto
+    // plano; NO viajan en el respaldo .json) y recordatorios entendidos.
+    "recoveryCodes", "reminderAcks"];
   let DB = null; // { tables: {name: [rows]}, seq: {name: n}, tombstones: [{table,id,updatedAt}] }
   const dirty = new Set(); // "tabla:id" pendientes de subir a la nube
 
@@ -822,6 +825,49 @@
     if (cloud.mode === "cloud") void cloud.clearAlert(username);
   }
 
+  // ----- P2: códigos de recuperación de la Administradora (sin internet).
+  // Juego de 6 códigos de UN SOLO uso, guardados SOLO como huella SHA-256
+  // con sal (igual que las contraseñas) — nunca en texto plano y nunca en
+  // el respaldo .json. Generar un juego nuevo anula el anterior completo.
+  // En modo nube el juego viaja SOLO como huellas en el documento
+  // «credenciales/{usuario}» (campo recovery), para canjearlo en
+  // cualquier equipo; la colección de datos jamás lo contiene.
+  const RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  function newRecoveryCodePlain() {
+    const rnd = new Uint32Array(8);
+    crypto.getRandomValues(rnd);
+    let s = "";
+    for (let i = 0; i < 8; i++) s += RECOVERY_ALPHABET[rnd[i] % RECOVERY_ALPHABET.length];
+    return `${s.slice(0, 4)}-${s.slice(4)}`;
+  }
+  const normalizeRecoveryCode = (code) => String(code ?? "").toUpperCase().replace(/[\s-]+/g, "");
+  async function generateRecoverySetLocal(userId) {
+    DB.tables.recoveryCodes = DB.tables.recoveryCodes.filter((c) => c.userId !== userId);
+    const plains = [];
+    for (let i = 0; i < 6; i++) {
+      const plain = newRecoveryCodePlain();
+      const salt = newSalt();
+      const hash = await hashPassword(normalizeRecoveryCode(plain), salt);
+      insertRow("recoveryCodes", { userId, salt, hash, usedAt: null, createdAt: nowMs() });
+      plains.push(plain);
+    }
+    scheduleSave();
+    return plains;
+  }
+  function recoverySetForDoc(userId) {
+    return DB.tables.recoveryCodes
+      .filter((c) => c.userId === userId)
+      .map((c) => ({ salt: c.salt, hash: c.hash, usedAt: c.usedAt ?? null }));
+  }
+  async function pushRecoveryToDoc(username, userId) {
+    if (cloud.mode !== "cloud" || !cloud.fs) return;
+    try {
+      await cloud.fs.collection("credenciales").doc(username).set(
+        { recovery: recoverySetForDoc(userId), updatedAt: nowMs() }, { merge: true },
+      );
+    } catch { /* sin red o sin permiso: el juego local sigue valiendo en este equipo */ }
+  }
+
   function toStudentOut(s, teachers, window) {
     return {
       id: s.id, firstNames: s.firstNames, lastNames: s.lastNames, sex: s.sex, level: s.level,
@@ -1024,6 +1070,13 @@
         enrollmentHistory = enrollmentHistory.filter(
           (g) => myGroups.has(`${g.grade}|${g.tanda}`) && (mySections.size === 0 || mySections.has(g.section)),
         );
+        // P6: el historial de movimientos de un grupo lo ve SOLO su
+        // maestra TITULAR. Una especialista (o una maestra sin ficha) no
+        // recibe los movimientos de ningún grupo: los conteos quedan,
+        // las líneas de movimientos van vacías.
+        if (!myTeacherRec || myTeacherRec.kind !== "aula") {
+          enrollmentHistory = enrollmentHistory.map((g) => ({ ...g, movements: [] }));
+        }
       }
       enrollmentHistory.sort((a, b) => a.schoolYear === b.schoolYear
         ? `${a.grade}|${a.tanda}|${a.section}`.localeCompare(`${b.grade}|${b.tanda}|${b.section}`, "es")
@@ -1076,7 +1129,15 @@
     // Calificaciones de los estudiantes visibles para el rol (B3): la
     // maestra solo recibe las de SUS estudiantes; gestión y coordinadora
     // (solo lectura) reciben todas.
-    const gradeRows = DB.tables.grades.filter((g) => visibleIds.has(g.studentId));
+    // P5: y SOLO de SUS asignaturas asignadas en Maestros (la titular, las
+    // suyas dentro de sus grupos; la especialista, solo su columna). Las
+    // notas de otra asignatura ni siquiera viajan al equipo de la maestra.
+    let gradeRows = DB.tables.grades.filter((g) => visibleIds.has(g.studentId));
+    if (role === "Maestra") {
+      const myTeacherRec = previewTeacher ?? teacherRows.find((t) => t.userId === effUserId);
+      const mySubjects = new Set(myTeacherRec ? parseArr(myTeacherRec.subjects) : []);
+      gradeRows = gradeRows.filter((g) => mySubjects.has(g.subject));
+    }
     const schedRows = [...DB.tables.scheduleEntries].sort((a, b) => (a.weekday - b.weekday) || (a.startMin - b.startMin));
     const eventRows = [...DB.tables.calendarEvents].sort((a, b) => (a.date === b.date ? (a.time ?? "").localeCompare(b.time ?? "") : a.date < b.date ? -1 : 1));
     const categories = [...new Set([...BASE_CATS, ...DB.tables.calendarCategories.map((c) => c.name)])];
@@ -1180,6 +1241,17 @@
       currentSchoolYear,
       schoolYears,
       enrollmentHistory,
+      // P3: recordatorios que ESTA persona ya marcó como entendidos (la
+      // sesión real, no la del «Ver como»): el contador de pendientes del
+      // icono y de Inicio sale de aquí.
+      myReminderAcks: DB.tables.reminderAcks
+        .filter((a) => a.username === info.user.username)
+        .map((a) => a.eventId),
+      // P2: códigos de recuperación sin usar de la Administradora (-1 si
+      // no aplica a esta sesión).
+      recoveryCodesLeft: role === "Administradora" && parseArr(info.user.roles).includes("Administradora")
+        ? DB.tables.recoveryCodes.filter((c) => c.userId === info.user.id && c.usedAt == null).length
+        : -1,
     };
   }
 
@@ -1191,6 +1263,17 @@
     getData: async (args) => {
       const info = requireSession(args.token);
       return buildGetData(info, args);
+    },
+
+    // P3: «Marcar como entendido» — el recordatorio deja de contar en los
+    // pendientes de ESTA persona (icono e Inicio). El estado es por
+    // persona, se guarda local y se sincroniza (colección «entendidos»).
+    ackReminder: async (args) => {
+      const info = requireSession(args.token);
+      if (!DB.tables.reminderAcks.some((a) => a.username === info.user.username && a.eventId === args.eventId)) {
+        insertRow("reminderAcks", { username: info.user.username, eventId: args.eventId, ackedAt: nowMs() });
+      }
+      return ok;
     },
 
     // ---------- Estudiantes ----------
@@ -1208,6 +1291,10 @@
       const groupStr = groupLabel({ grade: args.grade, section: args.section, tanda: args.tanda });
       if (args.id) {
         const old = findRow("students", args.id);
+        // P6: la fecha de ingreso al centro NUNCA se mueve — si el
+        // estudiante ya la tiene, una edición la conserva tal cual (solo
+        // se puede COMPLETAR cuando aún falta).
+        if (old?.entryDate) values.entryDate = old.entryDate;
         let status;
         if (old && args.type !== old.type) {
           status = args.type === "Transferido" || args.type === "Egresado" ? "historial" : "activo";
@@ -1883,7 +1970,10 @@
         void passwordHash; void salt; void uid;
         return rest;
       }));
-      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"]) {
+      // El respaldo NUNCA incluye los códigos de recuperación (P2): solo
+      // viajan sus huellas entre equipos por «credenciales», jamás en el
+      // .json. Los entendidos (P3) sí, como cualquier otro dato.
+      for (const t of ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarEvents", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"]) {
         put(t, DB.tables[t]);
       }
       return { version: 1, exportedAt: nowMs(), tables };
@@ -1924,7 +2014,7 @@
           restored += 1;
         }
       }
-      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins"];
+      const known = ["teachers", "students", "attendance", "monthStatus", "payments", "moraPayments", "achievements", "scheduleEntries", "grades", "calendarCategories", "crmProspects", "studentMaterials", "historyLog", "importRows", "teacherEnrollments", "settings", "staffMembers", "failedLogins", "reminderAcks"];
       for (const name of known) {
         const rows = args.tables[name];
         if (!rows) continue;
@@ -2032,13 +2122,25 @@
     const snap = await cloud.fs.collection("usuarios").get();
     return snap.docs.map((d) => ({ uid: d.id, data: d.data() }));
   }
+  // Alcance de una maestra para las reglas de la nube (P5/P6): sus grupos
+  // (todos, para acotar estudiantes/asistencia), SOLO los de TITULAR
+  // (para el historial de movimientos) y sus asignaturas (para
+  // Calificaciones). Interfaz, código y reglas dicen lo mismo.
+  function profileScopeFields(teacherRec) {
+    if (!teacherRec) return { grupos: [], asignaturas: [], gruposTitular: [] };
+    return {
+      grupos: gruposForProfile(teacherRec),
+      asignaturas: parseArr(teacherRec.subjects),
+      gruposTitular: teacherRec.kind === "aula" ? gruposForProfile(teacherRec) : [],
+    };
+  }
   cloud.syncTeacherProfileGrupos = async (teacherId) => {
     if (cloud.mode !== "cloud" || !cloud.sessionActiva) return;
     const t = findRow("teachers", teacherId);
     if (!t?.userId) return;
     const user = findRow("users", t.userId);
     if (!user?.uid) return;
-    try { await writeProfile(user.uid, { grupos: gruposForProfile(t), updatedAt: nowMs() }); } catch { /* la nube se reintenta luego */ }
+    try { await writeProfile(user.uid, { ...profileScopeFields(t), updatedAt: nowMs() }); } catch { /* la nube se reintenta luego */ }
   };
   // Alertas de intentos fallidos en la nube (colección «alertas»): la
   // administradora las ve aunque el intento haya sido en otro equipo.
@@ -2090,7 +2192,13 @@
     { table: "calendarEvents", col: "calendario", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "crmProspects", col: "prospectos", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "studentMaterials", col: "materiales", docId: (r) => String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
-    { table: "historyLog", col: "historial", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
+    // P6: el historial lleva su grupoKey (del grupo destino, o del de
+    // origen si no hay destino) para que las reglas de la nube lo acoten
+    // a la maestra TITULAR de ese grupo.
+    { table: "historyLog", col: "historial", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => { const g = parseGroupLabel(r.toGroup) ?? parseGroupLabel(r.fromGroup); return { ...stripLocal(r), grupoKey: g ? `${g.grade}|${g.section}|${g.tanda}` : "" }; } },
+    // P3: entendidos por persona (docId «usuario__evento»): cada quien
+    // sincroniza SOLO los suyos; las reglas lo exigen igual.
+    { table: "reminderAcks", col: "entendidos", docId: (r) => `${r.username}__${r.eventId}`, keyOf: (r) => `${r.username}|${r.eventId}`, findBy: (rows, d) => rows.find((r) => r.username === d.username && r.eventId === d.eventId), fields: (r) => ({ ...stripLocal(r) }) },
     { table: "importRows", col: "importaciones", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "teacherEnrollments", col: "matriculas", docId: (r) => `${r.teacherName}__${r.tanda}`, keyOf: (r) => `${r.teacherName}|${r.tanda}`, findBy: (rows, d) => rows.find((r) => r.teacherName === d.teacherName && r.tanda === d.tanda), fields: (r) => ({ ...stripLocal(r) }) },
     { table: "staffMembers", col: "personal", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
@@ -2148,6 +2256,13 @@
   async function pullCollection(map, myGroups) {
     if (cloud.mode !== "cloud" || !cloud.fs) return;
     let q = cloud.fs.collection(map.col);
+    if (map.table === "reminderAcks") {
+      // P3: cada persona baja SOLO sus entendidos (las reglas de la nube
+      // no dejan leer los de otra persona).
+      const me = cloud.lastUser?.username;
+      if (!me) return;
+      q = q.where("username", "==", me);
+    }
     if (myGroups && ["estudiantes", "asistencia", "materiales", "logros", "calificaciones"].includes(map.col)) {
       if (myGroups.length === 0) return;
       q = q.where("grupoKey", "in", myGroups.slice(0, 30));
@@ -2240,6 +2355,11 @@
       if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "materiales", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
       let q = cloud.fs.collection(map.col);
+      if (map.table === "reminderAcks") {
+        const me = cloud.lastUser?.username;
+        if (!me) continue;
+        q = q.where("username", "==", me);
+      }
       if (myGroups && ["estudiantes", "asistencia", "materiales", "logros", "calificaciones"].includes(map.col)) {
         if (myGroups.length === 0) continue;
         q = q.where("grupoKey", "in", myGroups.slice(0, 30));
@@ -2380,9 +2500,12 @@
       teacherPick: !founder && args.role === "Maestra" && args.teacher ? JSON.stringify(args.teacher) : null,
       mustChangePassword: 0, createdAt: nowMs(), uid: null,
     });
-    if (!founder) return { pending: true, session: null };
+    if (!founder) return { pending: true, session: null, recoveryCodes: null };
     linkStaffMemberByName(user.id, args.name);
-    return { pending: false, session: makeSession(user, finalRole) };
+    // P2: la fundadora recibe su juego de códigos de recuperación UNA sola
+    // vez en esta respuesta (en el equipo quedan solo las huellas).
+    const recoveryCodes = await generateRecoverySetLocal(user.id);
+    return { pending: false, session: makeSession(user, finalRole), recoveryCodes };
   }
   async function localLogin(args) {
     ensureSeed();
@@ -2501,7 +2624,7 @@
       roles,
       teacherPick: localUser.teacherPick ?? null,
       mustChangePassword: localUser.mustChangePassword === 1,
-      grupos: roles.includes("Maestra") ? gruposForProfile(teacherRec) : [],
+      ...(roles.includes("Maestra") ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
       createdAt: localUser.createdAt ?? nowMs(), updatedAt: nowMs(),
       migrada: true,
     };
@@ -2556,7 +2679,7 @@
       nombre: args.name, username, estado: founder ? "activa" : "pendiente",
       roles: [founder ? "Administradora" : args.role],
       teacherPick: !founder && args.role === "Maestra" && args.teacher ? JSON.stringify(args.teacher) : null,
-      mustChangePassword: false, grupos: [], createdAt: nowMs(), updatedAt: nowMs(),
+      mustChangePassword: false, grupos: [], asignaturas: [], gruposTitular: [], createdAt: nowMs(), updatedAt: nowMs(),
     };
     try {
       await cloud.fs.collection("usuarios").doc(uid).set(base);
@@ -2571,11 +2694,16 @@
       try { await cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }); } catch { /* noop */ }
       linkStaffMemberByName(localUser.id, args.name);
       cloud.sessionUid = uid; cloud.sessionActiva = true;
+      // P2: juego de códigos de la fundadora — huellas en este equipo y en
+      // su documento «credenciales» (nunca texto plano); el texto plano se
+      // devuelve UNA sola vez en esta respuesta.
+      const recoveryCodes = await generateRecoverySetLocal(localUser.id);
+      await pushRecoveryToDoc(username, localUser.id);
       void afterLoginSync(localUser, "Administradora");
-      return { pending: false, session: makeSession(localUser, "Administradora") };
+      return { pending: false, session: makeSession(localUser, "Administradora"), recoveryCodes };
     }
     try { await cloud.auth.signOut(); } catch { /* noop */ }
-    return { pending: true, session: null };
+    return { pending: true, session: null, recoveryCodes: null };
   }
   async function afterLoginSync(localUser, role) {
     cloud.lastUser = localUser;
@@ -2721,6 +2849,101 @@
       await cloud.ready;
       return cloud.mode === "cloud" ? cloudLogin(args) : localLogin(args);
     },
+    // P2: la Administradora genera un juego NUEVO de 6 códigos (anula el
+    // anterior completo). Se devuelven en texto plano UNA sola vez.
+    generateRecoveryCodes: async (args) => {
+      const info = requireSession(args.token);
+      if (info.role !== "Administradora" || !parseArr(info.user.roles).includes("Administradora")) {
+        throw new Error("Solo la administradora puede generar sus códigos de recuperación.");
+      }
+      const codes = await generateRecoverySetLocal(info.user.id);
+      if (cloud.mode === "cloud") await pushRecoveryToDoc(info.user.username, info.user.id);
+      return { codes };
+    },
+    // P2: canje de UN código — entra directo a crear la contraseña nueva
+    // obligatoria. Los intentos fallidos cuentan para el mismo freno B4
+    // y generan la misma alerta; el código usado queda anulado.
+    redeemRecoveryCode: async (args) => {
+      await cloud.ready;
+      ensureSeed();
+      const username = String(args.username ?? "").trim().toLowerCase();
+      assertNotLocked(username);
+      const user = DB.tables.users.find((u) => u.username === username);
+      const isAdmin = !!user && user.status === "activa" && parseArr(user.roles).includes("Administradora");
+      if (!isAdmin) {
+        recordFailedLogin(String(args.username ?? "").trim(), !!user);
+        throw new Error("La recuperación con código es solo para la cuenta Administradora.");
+      }
+      const normalized = normalizeRecoveryCode(args.code);
+      // 1) El juego guardado en ESTE equipo.
+      let localMatch = null;
+      for (const c of DB.tables.recoveryCodes.filter((x) => x.userId === user.id && x.usedAt == null)) {
+        if ((await hashPassword(normalized, c.salt)) === c.hash) { localMatch = c; break; }
+      }
+      // 2) El juego de la nube (documento «credenciales»): vale en
+      // cualquier equipo donde la administradora entre.
+      let cloudRows = null;
+      let cloudIdx = -1;
+      if (cloud.mode === "cloud" && cloud.fs) {
+        try {
+          if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+          const snap = await cloud.fs.collection("credenciales").doc(username).get();
+          if (snap.exists && Array.isArray(snap.data().recovery)) {
+            cloudRows = snap.data().recovery;
+            if (!localMatch) {
+              for (let i = 0; i < cloudRows.length; i++) {
+                const c = cloudRows[i];
+                if (c.usedAt) continue;
+                if ((await hashPassword(normalized, c.salt)) === c.hash) { cloudIdx = i; break; }
+              }
+            }
+          }
+        } catch { /* sin red: vale el juego local */ }
+      }
+      if (!localMatch && cloudIdx === -1) {
+        recordFailedLogin(String(args.username ?? "").trim(), true);
+        throw new Error("Ese código no es válido (o ya fue usado). Revisa el papel de tus códigos e inténtalo de nuevo.");
+      }
+      // Éxito: el código queda ANULADO en los dos mundos.
+      if (localMatch) updateRow("recoveryCodes", localMatch.id, { usedAt: nowMs() });
+      if (cloudRows) {
+        const hit = cloudRows.findIndex((c) => !c.usedAt && c.hash === (localMatch?.hash ?? cloudRows[cloudIdx]?.hash));
+        if (hit >= 0) cloudRows[hit].usedAt = nowMs();
+        if (cloudIdx >= 0) cloudRows[cloudIdx].usedAt = nowMs();
+        try {
+          await cloud.fs.collection("credenciales").doc(username).set(
+            { recovery: cloudRows, updatedAt: nowMs() }, { merge: true },
+          );
+        } catch { /* el canje local ya quedó hecho */ }
+      }
+      clearFailedLogin(user.username);
+      // La contraseña anterior deja de servir y el cambio es obligatorio:
+      // en local se guarda una huella inutilizable; en la nube se anulan
+      // las claves de «credenciales» y la sesión entra «sin nube», para
+      // que el cambio obligatorio deje la clave nueva como clave de la
+      // app (el mismo camino que una contraseña provisional).
+      const salt = newSalt();
+      const deadHash = await hashPassword(newToken(), salt);
+      updateRow("users", user.id, { passwordHash: deadHash, salt, mustChangePassword: 1 });
+      if (cloud.mode === "cloud" && cloud.fs) {
+        try {
+          await cloud.fs.collection("credenciales").doc(username).set({
+            hash: null, salt: null, provHash: null, provSalt: null, mustChange: true, updatedAt: nowMs(),
+          }, { merge: true });
+        } catch { /* noop */ }
+        if (user.uid) { try { await writeProfile(user.uid, { mustChangePassword: true, updatedAt: nowMs() }); } catch { /* noop */ } }
+      }
+      for (const s of [...DB.tables.sessions]) if (s.userId === user.id) deleteRow("sessions", s.id);
+      writeHistory([{
+        studentName: user.name, action: "Recuperó su acceso con un código de recuperación",
+        fromGroup: null, toGroup: null, date: todayISO(), roleName: "Administradora",
+      }]);
+      const fresh = findRow("users", user.id) ?? user;
+      const session = makeSession({ ...fresh, mustChangePassword: 1 }, "Administradora");
+      const sessRow = DB.tables.sessions.find((s) => s.token === session.token);
+      if (sessRow && cloud.mode === "cloud") sessRow.cloudless = 1;
+      return session;
+    },
     sessionInfo: async (args) => {
       const info = requireSession(args.token);
       return {
@@ -2834,7 +3057,7 @@
         const teacherRec = teacherId ? findRow("teachers", teacherId) : teacherRecordForUser(target.id);
         await writeProfile(target.uid, {
           estado: "activa", roles: [args.role], teacherPick: null,
-          grupos: args.role === "Maestra" ? gruposForProfile(teacherRec) : [],
+          ...(args.role === "Maestra" ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
           updatedAt: nowMs(),
         });
       }
@@ -2888,7 +3111,11 @@
         teacherRec = null;
       }
       if (cloud.mode === "cloud" && target.uid) {
-        await writeProfile(target.uid, { roles, grupos: roles.includes("Maestra") ? gruposForProfile(teacherRec) : [], updatedAt: nowMs() });
+        await writeProfile(target.uid, {
+          roles,
+          ...(roles.includes("Maestra") ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
+          updatedAt: nowMs(),
+        });
       }
       return ok;
     },
