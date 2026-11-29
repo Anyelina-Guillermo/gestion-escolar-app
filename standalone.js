@@ -2446,7 +2446,15 @@
   function loadScript(src) {
     return new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = src; s.onload = () => resolve(); s.onerror = () => reject(new Error("cdn"));
+      // ARREGLO ARRANQUE (mge-v11): una conexión TRABADA (ni carga ni
+      // error) dejaba esta promesa pendiente para siempre, y con ella
+      // `cloud.ready`: TODAS las acciones de la app esperaban sin fin y
+      // la pantalla se quedaba en «Cargando…». Con tiempo límite, el
+      // arranque cae al modo local seguro, como estaba diseñado.
+      const timer = setTimeout(() => reject(new Error("cdn-timeout")), 12000);
+      s.src = src;
+      s.onload = () => { clearTimeout(timer); resolve(); };
+      s.onerror = () => { clearTimeout(timer); reject(new Error("cdn")); };
       document.head.appendChild(s);
     });
   }
@@ -2463,7 +2471,15 @@
       cloud.fb = fb;
       cloud.auth = fb.auth();
       cloud.fs = fb.firestore();
-      try { await cloud.fs.enablePersistence({ synchronizeTabs: true }); } catch { /* otra pestaña o no soportado */ }
+      // ARREGLO ARRANQUE (mge-v11): enablePersistence puede quedarse
+      // pendiente sin resolver ni rechazar (varias pestañas/ventanas de
+      // la app abierta): se le pone tiempo límite y el arranque sigue
+      // sin persistencia antes que quedarse colgado.
+      try {
+        const p = cloud.fs.enablePersistence({ synchronizeTabs: true });
+        p.catch(() => { /* otra pestaña o no soportado */ });
+        await Promise.race([p, new Promise((r) => setTimeout(r, 3000))]);
+      } catch { /* otra pestaña o no soportado */ }
       cloud.mode = "cloud";
     } catch {
       cloud.mode = "local"; // sin red para el SDK: respaldo local, como estaba diseñado
@@ -3408,7 +3424,18 @@
         if (prof.data.estado !== "activa") return false;
         cloud.sessionUid = au.uid;
         cloud.sessionActiva = true;
-        await afterLoginSync(fresh, role ?? parseArr(fresh.roles)[0]);
+        // ARREGLO ARRANQUE (mge-v11): la sincronización completa (bajada
+        // entera + subida de pendientes + migración de identidad C-2)
+        // corre EN SEGUNDO PLANO. Antes se esperaba AQUÍ, y sessionInfo
+        // con ella: con la migración de la consolidación por delante
+        // (cientos de escrituras secuenciales, y cada set() de Firestore
+        // solo resuelve con la confirmación del servidor), el arranque
+        // tardaba minutos o — con una sola escritura trabada — no
+        // volvía jamás: la app se quedaba en «Cargando…». La cuenta ya
+        // quedó validada arriba; la sincronización se pone al día sola
+        // y avisa por sus oyentes/bajadas, como en un login fresco
+        // (que siempre la lanzó con `void`).
+        void afterLoginSync(fresh, role ?? parseArr(fresh.roles)[0]);
         return true;
       } catch { return false; }
       finally { cloud.resumePromise = null; }
@@ -3709,12 +3736,21 @@
       // días): se REANUDA la nube en esta carga. Sin esto el equipo no
       // escuchaba ni subía nada hasta un login completo.
       if (cloud.mode === "cloud" && !cloud.sessionActiva && !info.sess.cloudless && info.user.uid) {
-        await resumeCloudSession(info.user, info.role);
-        // Si hay usuario de Firebase de ESTA cuenta pero su ficha ya no
-        // existe en la nube, la cuenta fue eliminada: la sesión local
-        // está muerta y se descarta (antes el espejo local la mantenía
-        // «viva» para siempre en este equipo).
-        try {
+        // ARREGLO ARRANQUE (mge-v11): lo que aquí se espera de la nube va
+        // con TIEMPO LÍMITE (4 s). La regresión de mge-v10: sessionInfo
+        // esperaba la reanudación COMPLETA (bajada + subida + la
+        // migración C-2) y una sola promesa de red trabada dejaba la app
+        // en «Cargando…» para siempre. Ahora, si la red no responde a
+        // tiempo, manda la sesión LOCAL — que requireSession ya validó
+        // en este equipo, el mismo criterio «sin red» del catch de abajo
+        // — y la reanudación sigue en segundo plano (resumeCloudSession
+        // conserva su promesa y enciende la sincronización al llegar).
+        const cloudCheck = (async () => {
+          await resumeCloudSession(info.user, info.role);
+          // Si hay usuario de Firebase de ESTA cuenta pero su ficha ya
+          // no existe en la nube, la cuenta fue eliminada: la sesión
+          // local está muerta y se descarta (antes el espejo local la
+          // mantenía «viva» para siempre en este equipo).
           const au = cloud.auth?.currentUser;
           if (au && au.uid === info.user.uid) {
             const prof = await fetchProfile(au.uid);
@@ -3723,6 +3759,17 @@
               throw new Error("Tu cuenta ya no existe en la nube. Habla con la administradora.");
             }
           }
+        })();
+        // Si vence el límite, el resultado tardío de la comprobación no
+        // debe quedar como rechazo sin manejar (y si al final detecta
+        // la cuenta eliminada, la sesión local ya quedó borrada: la
+        // próxima acción pedirá entrar de nuevo, como corresponde).
+        cloudCheck.catch(() => { /* la sesión local de este arranque ya se devolvió */ });
+        try {
+          await Promise.race([
+            cloudCheck,
+            new Promise((resolve) => setTimeout(resolve, 4000)),
+          ]);
         } catch (e) {
           if (e instanceof Error && e.message.startsWith("Tu cuenta ya no existe")) throw e;
           /* sin red: la sesión local sigue valiendo en este equipo */
