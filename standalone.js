@@ -17,6 +17,17 @@
 //     dueña: gana el cambio MÁS RECIENTE (updatedAt en milisegundos,
 //     Last-Write-Wins), con las reglas de deploy/firestore.rules.
 //
+//   · UNIFICACIÓN DE CUENTAS (2026-11-29): con nube configurada, la nube es
+//     la fuente oficial de cuentas. Una cuenta que SOLO existe en este
+//     equipo se ofrece migrar al entrar: la contraseña se valida contra su
+//     huella local (SHA-256 con sal) y recién entonces se crea su cuenta de
+//     Firebase Auth con la contraseña escrita en ese momento (nunca se
+//     guarda ni se envía en texto plano desde el almacenamiento),
+//     conservando usuario, roles y estado (activa queda activa; pendiente
+//     queda pendiente y lo dice con claridad). Tras cada ingreso en la nube
+//     queda en el equipo la huella de la contraseña, para seguir entrando
+//     AQUÍ sin conexión; al volver la conexión se resincroniza todo.
+//
 // La app de Muse NO usa este archivo: su funcionamiento queda intacto.
 // ============================================================================
 (function () {
@@ -1708,6 +1719,8 @@
     fb: null, auth: null, fs: null,
     sessionUid: null,       // uid de Firebase Auth de la sesión del equipo
     sessionActiva: false,   // la cuenta está aprobada (puede sincronizar)
+    lastUser: null,         // última cuenta que entró (para resincronizar)
+    lastRole: null,
     unsubs: [],
     pushing: false,
     pushTimer: null,
@@ -1951,6 +1964,17 @@
     for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
     cloud.unsubs = [];
     if (cloud.mode !== "cloud" || !cloud.fs) return;
+    // Cuentas en vivo para gestión: una solicitud creada en OTRO equipo
+    // aparece sola en «Roles y personal» para aprobarla desde aquí.
+    if (role === "Administradora" || role === "Directora") {
+      try {
+        cloud.unsubs.push(cloud.fs.collection("usuarios").onSnapshot((snap) => {
+          let changed = false;
+          for (const d of snap.docs) { profileToLocalUser(d.id, d.data()); changed = true; }
+          if (changed) notifyUiRefresh();
+        }, () => { /* permiso o red: la bajada al entrar cubre */ }));
+      } catch { /* noop */ }
+    }
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     for (const map of CLOUD_MAP) {
       if (role === "Maestra" && ["cobros", "pagos", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
@@ -2047,7 +2071,14 @@
       if (dirty.size > 0) schedulePush();
     }
   }
-  window.addEventListener("online", () => { schedulePush(); });
+  window.addEventListener("online", () => {
+    schedulePush();
+    // Al volver la conexión, la nube vuelve a mandar: se baja lo nuevo y se
+    // sube lo pendiente (en conflicto gana el cambio más reciente).
+    if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
+      void afterLoginSync(cloud.lastUser, cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0]);
+    }
+  });
 
   // ------------------------------------------------------------------ cuentas: modo local
   async function localRegister(args) {
@@ -2102,10 +2133,125 @@
     return makeSession(user, args.role ?? roles[0]);
   }
 
+  // ------------------------------------------------------------------ cuentas: unificación local ↔ nube
+  const PENDING_MSG = "Tu cuenta está pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.";
+  // Respuesta de sesión compartida (elección de rol incluida), igual que en
+  // el ingreso local: sirve para el ingreso en la nube, el de respaldo sin
+  // conexión y el que sigue a una migración.
+  function buildSessionResponse(localUser, args) {
+    const roles = [...new Set(parseArr(localUser.roles))];
+    if (roles.length === 0) throw new Error("Tu cuenta no tiene rol asignado. Habla con la administradora.");
+    if (roles.length > 1 && !args.role) {
+      return {
+        token: null, needsRoleChoice: true, roles,
+        user: { id: localUser.id, name: localUser.name, username: localUser.username, roles, activeRole: null, mustChangePassword: localUser.mustChangePassword === 1 },
+      };
+    }
+    if (args.role && !roles.includes(args.role)) {
+      throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
+    }
+    return makeSession(localUser, args.role ?? roles[0]);
+  }
+  // Tras un ingreso en la nube verificado, la huella (SHA-256 con sal) de la
+  // contraseña recién escrita queda SOLO en este equipo: es lo que permite
+  // seguir entrando aquí sin conexión. Nunca se guarda en texto plano.
+  async function cacheLocalCredential(user, password) {
+    try {
+      const salt = newSalt();
+      user.salt = salt;
+      user.passwordHash = await hashPassword(password, salt);
+      scheduleSave();
+    } catch { /* el respaldo sin conexión es opcional */ }
+  }
+  // Ingreso de respaldo SIN conexión: solo sirve para una cuenta que ya
+  // entró alguna vez en ESTE equipo (tiene huella local guardada).
+  async function tryOfflineLogin(args) {
+    const username = String(args.username).trim().toLowerCase();
+    const user = DB.tables.users.find((u) => u.username === username);
+    if (!user || !user.passwordHash || !user.salt) return null;
+    const hash = await hashPassword(args.password, user.salt);
+    if (hash !== user.passwordHash) return null;
+    if (user.status === "pendiente") throw new Error(PENDING_MSG);
+    clearFailedLogin(user.username);
+    const session = buildSessionResponse(user, args);
+    if (session.token) {
+      const sessRow = DB.tables.sessions.find((s) => s.token === session.token);
+      if (sessRow) sessRow.cloudless = 1; // sin sesión de Firebase: no se toca la nube hasta volver la conexión
+    }
+    return session;
+  }
+  // Migración de una cuenta que SOLO existe en este equipo a la nube.
+  // La contraseña ya se validó contra la huella local en cloudLogin; aquí se
+  // usa la contraseña recién escrita SOLO para crear su cuenta de Firebase
+  // Auth (que la guarda con su propia huella): jamás viaja ni se guarda en
+  // texto plano, y el estado y los roles se conservan tal cual.
+  async function migrateLocalAccount(localUser, args) {
+    const username = localUser.username;
+    const roles = parseArr(localUser.roles);
+    const isAdmin = roles.includes("Administradora");
+    let founder = false;
+    if (isAdmin) {
+      // Solo migra como Administradora si la nube aún no tiene la suya
+      // (es la fundadora de este equipo y la nube está vacía: tope 1).
+      try {
+        if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+        const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+        founder = !f.exists;
+      } catch { founder = false; }
+      if (!founder) {
+        throw new Error("Tu cuenta local es de Administradora, pero la nube ya tiene su Administradora. Habla con ella para entrar desde la nube.");
+      }
+    }
+    let cred;
+    try {
+      cred = await cloud.auth.createUserWithEmailAndPassword(emailFor(username), args.password);
+    } catch (e) {
+      if (e && e.code === "auth/email-already-in-use") return null; // ya existe en la nube: no es una migración
+      throw new Error("No se pudo vincular tu cuenta con la nube. Revisa tu conexión e inténtalo de nuevo.");
+    }
+    const uid = cred.user.uid;
+    const teacherRec = teacherRecordForUser(localUser.id);
+    const profile = {
+      nombre: localUser.name, username,
+      estado: localUser.status === "activa" ? "activa" : "pendiente",
+      roles,
+      teacherPick: localUser.teacherPick ?? null,
+      mustChangePassword: localUser.mustChangePassword === 1,
+      grupos: roles.includes("Maestra") ? gruposForProfile(teacherRec) : [],
+      createdAt: localUser.createdAt ?? nowMs(), updatedAt: nowMs(),
+      migrada: true,
+    };
+    try {
+      await cloud.fs.collection("usuarios").doc(uid).set(profile);
+    } catch {
+      try { await cred.user.delete(); } catch { /* noop */ }
+      throw new Error("No se pudo vincular tu cuenta con la nube. Inténtalo de nuevo.");
+    }
+    if (founder) {
+      try { await cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }); } catch { /* noop */ }
+    }
+    updateRow("users", localUser.id, { uid });
+    const updated = findRow("users", localUser.id) ?? localUser;
+    if (profile.estado === "pendiente") {
+      try { await cloud.auth.signOut(); } catch { /* noop */ }
+      throw new Error("Tu cuenta se vinculó con la nube y quedó pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.");
+    }
+    clearFailedLogin(username);
+    cloud.sessionUid = uid; cloud.sessionActiva = true;
+    const session = buildSessionResponse(updated, args);
+    void afterLoginSync(updated, args.role ?? roles[0]);
+    return session;
+  }
+
   // ------------------------------------------------------------------ cuentas: modo nube (Firebase Auth)
   async function cloudRegister(args) {
     ensureSeed();
     const username = String(args.username).toLowerCase();
+    const localDup = DB.tables.users.find((u) => u.username === username);
+    if (localDup && !localDup.uid) {
+      throw new Error("Ese usuario ya existe en este equipo. Entra con tu contraseña y tu cuenta se vinculará a la nube.");
+    }
+    if (localDup && localDup.uid) throw new Error("Ese usuario ya existe. Elige otro.");
     let cred;
     try {
       cred = await cloud.auth.createUserWithEmailAndPassword(emailFor(username), args.password);
@@ -2148,6 +2294,8 @@
     return { pending: true, session: null };
   }
   async function afterLoginSync(localUser, role) {
+    cloud.lastUser = localUser;
+    cloud.lastRole = role;
     try {
       const teacherRec = teacherRecordForUser(localUser.id);
       await pullAll(role, teacherRec);
@@ -2173,8 +2321,11 @@
       const localUser = profileToLocalUser(cred.user.uid, prof.data);
       if (prof.data.estado === "pendiente") {
         try { await cloud.auth.signOut(); } catch { /* noop */ }
-        throw new Error("Tu cuenta está pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.");
+        throw new Error(PENDING_MSG);
       }
+      // La nube manda y ya verificó la contraseña: su huella queda en este
+      // equipo para poder seguir entrando aquí si se cae la conexión.
+      await cacheLocalCredential(localUser, args.password);
       clearFailedLogin(username);
       cloud.sessionUid = cred.user.uid; cloud.sessionActiva = true;
       const roles = [...new Set(parseArr(localUser.roles))];
@@ -2229,7 +2380,30 @@
           }
         }
       }
-    } catch { /* se cae al error genérico */ }
+    } catch { /* se cae a la migración o al error genérico */ }
+    // Sin conexión con la nube: respaldo local de este equipo (solo cuentas
+    // que ya entraron aquí alguna vez y tienen su huella guardada).
+    if (authErrorCode === "auth/network-request-failed"
+      || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+      const offline = await tryOfflineLogin(args);
+      if (offline) return offline;
+      throw new Error("Sin conexión: en este equipo solo puedes entrar con una cuenta que ya haya entrado aquí antes.");
+    }
+    // ¿Cuenta que SOLO existe en este equipo? Si la contraseña coincide con
+    // su huella local, se ofrece la migración: se vincula a la nube con su
+    // mismo usuario, rol y estado, en vez de un «incorrectos» sin salida.
+    const localOnly = DB.tables.users.find(
+      (u) => u.username === username && !u.uid && u.passwordHash && u.salt,
+    ) ?? null;
+    if (localOnly) {
+      const hash = await hashPassword(args.password, localOnly.salt);
+      if (hash === localOnly.passwordHash) {
+        const migrated = await migrateLocalAccount(localOnly, args);
+        if (migrated) return migrated;
+        // migrated === null: ese usuario ya existía en la nube con otra
+        // contraseña — cae al error genérico de abajo.
+      }
+    }
     recordFailedLogin(String(args.username).trim(), authErrorCode === "auth/wrong-password" || authErrorCode === "auth/invalid-credential");
     throw new Error("Usuario o contraseña incorrectos.");
   }
