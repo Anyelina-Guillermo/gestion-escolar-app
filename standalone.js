@@ -349,6 +349,133 @@
     return `${ny}-${String(nm).padStart(2, "0")}`;
   }
 
+  // Reparto de la mensualidad por selección (P18, 2026-11-30): espejo
+  // EXACTO de client/src/lib.ts y del servidor (la batería de paridad
+  // enfrenta estas funciones en los tres motores). La administradora
+  // elige los meses que un pago de Mensualidad cubre; el dinero se
+  // reparte solo entre los marcados, en orden cronológico, cada mes
+  // hasta su cuota histórica; el excedente continúa por los meses
+  // siguientes. Sin selección, reparto automático P17 de siempre.
+  function planMonthlyApplications(amount, selected, months) {
+    const idx = (y, m) => y * 12 + (m - 1);
+    const dueByIdx = new Map(months.map((c) => [idx(c.year, c.month), c]));
+    const plan = [];
+    let remaining = Math.max(0, Math.floor(amount));
+    const served = new Set();
+    const serve = (i) => {
+      if (remaining <= 0) return;
+      const c = dueByIdx.get(i);
+      if (!c || c.due <= 0 || served.has(i)) return;
+      const put = Math.min(remaining, c.due);
+      if (put > 0) {
+        plan.push({ year: c.year, month: c.month, amount: put });
+        remaining -= put;
+        served.add(i);
+      }
+    };
+    const sel = [...new Set(selected.map((s) => idx(s.year, s.month)))].sort((a, b) => a - b);
+    for (const i of sel) serve(i);
+    if (remaining > 0) {
+      const from = sel.length > 0 ? (sel[sel.length - 1] ?? 0) + 1 : Number.NEGATIVE_INFINITY;
+      const ordered = [...dueByIdx.keys()].sort((a, b) => a - b);
+      for (const i of ordered) if (i >= from) serve(i);
+    }
+    return plan;
+  }
+  function buildMonthlyPlan(input) {
+    const idx = (y, m) => y * 12 + (m - 1);
+    const [csY = 2026, csM = 10] = input.cobrosStart.split("-").map(Number);
+    const floorIdx = (csM >= 9 ? csY : csY - 1) * 12 + 8;
+    let startIdx = idx(csY, csM);
+    const lowerStartTo = (yy, mm) => {
+      const i = idx(yy, mm);
+      if (i < startIdx) startIdx = Math.max(i, floorIdx);
+    };
+    const [fY = 0, fM = 0] = input.firstMonth ? input.firstMonth.split("-").map(Number) : [];
+    if (input.firstMonth && fY > 0) lowerStartTo(fY, fM);
+    for (const r of input.recordMonths) lowerStartTo(r.year, r.month);
+    const targetIdx = idx(input.targetYear, input.targetMonth);
+    const selected = input.selected && input.selected.length > 0 ? input.selected : null;
+    const selIdx = selected ? selected.map((s) => idx(s.year, s.month)) : [];
+    let walkStart = startIdx;
+    if (walkStart > targetIdx) walkStart = targetIdx;
+    if (selIdx.length > 0) walkStart = Math.min(walkStart, Math.max(Math.min(...selIdx), floorIdx));
+    let walkEnd = Math.max(walkStart + 47, targetIdx + 24);
+    if (selIdx.length > 0) walkEnd = Math.max(walkEnd, Math.max(...selIdx) + 24);
+    const selSet = new Set(selIdx);
+    const beforeFirst = (yy, mm) =>
+      input.firstMonth !== null && fY > 0 && (yy < fY || (yy === fY && mm < fM));
+    const months = [];
+    const dueByKey = {};
+    for (let i = walkStart; i <= walkEnd; i++) {
+      const y = Math.floor(i / 12);
+      const m = (i % 12) + 1;
+      const express = selected ? selSet.has(i) : i === targetIdx;
+      const due = beforeFirst(y, m) && !express
+        ? 0
+        : Math.max(0, input.cuotaOf(y, m) - input.appliedOf(y, m));
+      months.push({ year: y, month: m, due });
+      dueByKey[`${y}-${m}`] = due;
+    }
+    return { applications: planMonthlyApplications(input.amount, selected ?? [], months), dueByKey };
+  }
+  // Plan de aplicación de UN pago a partir de las filas vigentes del
+  // estudiante (en una edición, las del pago editado ya descontadas).
+  function planForPaymentSA(opts) {
+    const appliedOf = (y, m) => {
+      const cuotaM = priceForMonthSA(opts.history, y, m).cuota;
+      const ms = opts.msRows.find((r) => r.studentId === opts.studentId && r.year === y && r.month === m);
+      if (ms?.status === "Pagado") return cuotaM;
+      const sum = opts.appRows
+        .filter((a) => a.year === y && a.month === m)
+        .reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+      return Math.min(cuotaM, sum);
+    };
+    return buildMonthlyPlan({
+      amount: opts.amount,
+      selected: opts.selected,
+      targetYear: opts.targetYear,
+      targetMonth: opts.targetMonth,
+      cobrosStart: opts.cobrosStart,
+      firstMonth: opts.firstMonthStr,
+      recordMonths: [
+        ...opts.msRows.map((r) => ({ year: r.year, month: r.month })),
+        ...opts.appRows.map((r) => ({ year: r.year, month: r.month })),
+      ],
+      appliedOf,
+      cuotaOf: (y, m) => priceForMonthSA(opts.history, y, m).cuota,
+    });
+  }
+  // Aplica un plan ya calculado a las tablas locales: inserta las
+  // aplicaciones y marca «Pagado» los meses que el pago completa.
+  function applyMonthlyPlanSA(opts) {
+    for (const app of opts.plan.applications) {
+      insertRow("paymentApplications", { paymentId: opts.paymentId, studentId: opts.studentId, year: app.year, month: app.month, amount: app.amount });
+      const due = opts.plan.dueByKey[`${app.year}-${app.month}`] ?? 0;
+      if (due > 0 && app.amount >= due) {
+        const existing = DB.tables.monthStatus.find((r) => r.studentId === opts.studentId && r.year === app.year && r.month === app.month);
+        if (existing) updateRow("monthStatus", existing.id, { status: "Pagado", payDate: opts.payDate });
+        else insertRow("monthStatus", { studentId: opts.studentId, year: app.year, month: app.month, status: "Pagado", payDate: opts.payDate, moraFrom: null, moraTo: null });
+      }
+    }
+  }
+  // Aplica el monto manual de mora de un pago, de la más antigua a la
+  // más reciente, registrada en su mes de origen (espejo del servidor).
+  function applyMoraSA(opts) {
+    let remaining = opts.amountMora ?? 0;
+    for (const pm of opts.pendingMora ?? []) {
+      if (remaining <= 0) break;
+      const pay = Math.min(remaining, pm.amount);
+      if (pay <= 0) continue;
+      insertRow("moraPayments", { studentId: opts.studentId, originYear: pm.originYear, originMonth: pm.originMonth, amount: pay, payDate: opts.payDate, paymentId: opts.paymentId });
+      remaining -= pay;
+      if (pay >= pm.amount) {
+        const msRow = DB.tables.monthStatus.find((mm) => mm.studentId === opts.studentId && mm.year === pm.originYear && mm.month === pm.originMonth);
+        if (msRow) updateRow("monthStatus", msRow.id, { moraTo: opts.payDate });
+      }
+    }
+  }
+
   // ------------------------------------------------------------------ semilla de ejemplo
   // La MISMA semilla determinista de la versión de Muse (127 estudiantes de
   // ejemplo, 8 maestras, horario, calendario, CRM, pagos y asistencia de
@@ -1340,7 +1467,7 @@
         // Blindaje anti-NaN: los montos siempre salen como números.
         amountMonthly: Number(p.amountMonthly) || 0, amountMora: Number(p.amountMora) || 0, amountExtra: Number(p.amountExtra) || 0,
       })),
-      moraPayments: mpRows.map((m) => ({ studentId: m.studentId, originYear: m.originYear, originMonth: m.originMonth, amount: Number(m.amount) || 0, payDate: m.payDate })),
+      moraPayments: mpRows.map((m) => ({ studentId: m.studentId, originYear: m.originYear, originMonth: m.originMonth, amount: Number(m.amount) || 0, payDate: m.payDate, paymentId: m.paymentId ?? null })),
       // P17: aplicación de la mensualidad de cada pago a los meses que cubre.
       paymentApplications: canCobros ? DB.tables.paymentApplications.map((a) => ({
         paymentId: a.paymentId, studentId: a.studentId, year: a.year, month: a.month, amount: Number(a.amount) || 0,
@@ -1826,32 +1953,61 @@
       if (hasMonthly && (args.year == null || args.month == null)) {
         throw new Error("Para cobrar la mensualidad hay que indicar el mes.");
       }
-      // P17 (espejo del servidor): cobertura actual por mes = lo aplicado
-      // por pagos anteriores; un mes marcado Pagado está cubierto entero.
+      const selected = args.selectedMonths && args.selectedMonths.length > 0 ? args.selectedMonths : null;
+      // P17/P18 (espejo del servidor): cobertura actual por mes = lo
+      // aplicado por pagos anteriores; un mes marcado Pagado está
+      // cubierto entero.
+      const appRows = DB.tables.paymentApplications.filter((a) => a.studentId === args.studentId);
+      const msRows = DB.tables.monthStatus.filter((r) => r.studentId === args.studentId);
       const appliedOf = (y, m) => {
         const cuotaM = priceForMonthSA(history, y, m).cuota;
-        const ms = DB.tables.monthStatus.find((r) => r.studentId === args.studentId && r.year === y && r.month === m);
+        const ms = msRows.find((r) => r.year === y && r.month === m);
         if (ms?.status === "Pagado") return cuotaM;
-        const sum = DB.tables.paymentApplications
-          .filter((a) => a.studentId === args.studentId && a.year === y && a.month === m)
+        const sum = appRows
+          .filter((a) => a.year === y && a.month === m)
           .reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
         return Math.min(cuotaM, sum);
       };
+      // Vigencia del estudiante (espejo del servidor): antes de su mes
+      // de ingreso no se aplica nada, SALVO los meses indicados
+      // expresamente en este cobro (los marcados, o el mes cobrado en
+      // el reparto automático).
+      const stu = DB.tables.students.find((s) => s.id === args.studentId);
+      const firstMonthStr = (stu?.entryDate ? stu.entryDate.slice(0, 7) : null)
+        ?? (stu ? isoFromTs(stu.createdAt).slice(0, 7) : null);
       let monthlyMoney = 0;
+      let plan = null;
       if (hasMonthly) {
         const cuotaTarget = priceForMonthSA(history, args.year, args.month).cuota;
-        // Bloqueo de doble cobro de la mensualidad de un mes ya pagado.
-        if (appliedOf(args.year, args.month) >= cuotaTarget && cuotaTarget > 0) {
+        // Bloqueo de doble cobro: con selección, la guarda mira los
+        // meses MARCADOS (un mes completo no se puede marcar); sin
+        // selección, el mes cobrado, como siempre.
+        if (selected) {
+          for (const s of selected) {
+            const cuotaM = priceForMonthSA(history, s.year, s.month).cuota;
+            if (cuotaM > 0 && appliedOf(s.year, s.month) >= cuotaM) {
+              throw new Error("Uno de los meses marcados ya está pagado por completo: no se puede cobrar dos veces. Desmárcalo y sigue.");
+            }
+          }
+        } else if (appliedOf(args.year, args.month) >= cuotaTarget && cuotaTarget > 0) {
           throw new Error("La mensualidad de ese mes ya está pagada: no se puede cobrar dos veces. Otros conceptos sí se pueden cobrar.");
         }
         monthlyMoney = args.amountMonthly ?? cuotaTarget;
         if (monthlyMoney <= 0) throw new Error("Escribe el monto de la mensualidad.");
+        plan = planForPaymentSA({
+          history, cobrosStart: String(settingsMap["cobros_start"] ?? "2026-10"), firstMonthStr,
+          appRows, msRows, studentId: args.studentId, targetYear: args.year, targetMonth: args.month,
+          amount: monthlyMoney, selected,
+        });
       }
       // M-2 (consolidación 29-11-2026): guarda contra el pago GEMELO
       // idéntico — el mismo envío dos veces (doble toque, reintento)
       // no cobra dos veces: si ya existe un pago con el mismo
       // estudiante, fecha, conceptos, montos, método y recibo creado
       // hace menos de 2 minutos, se devuelve ESE pago y no se crea otro.
+      // Con selección (P18), el gemelo además debe tener LAS MISMAS
+      // aplicaciones: el mismo dinero marcado para otros meses es otro
+      // pago.
       const twin = DB.tables.payments.find((p) => p.studentId === args.studentId
         && p.payDate === args.payDate
         && p.concepts === JSON.stringify(args.concepts)
@@ -1862,7 +2018,13 @@
         && p.amountMonthly === monthlyMoney
         && p.amountMora === (args.amountMora ?? 0)
         && p.amountExtra === (args.amountExtra ?? 0)
-        && Math.abs(nowMs() - (p.createdAt ?? 0)) < 120000);
+        && Math.abs(nowMs() - (p.createdAt ?? 0)) < 120000
+        && (!selected || !plan || (() => {
+          const theirs = appRows.filter((a) => a.paymentId === p.id)
+            .map((a) => `${a.year}-${a.month}:${a.amount}`).sort();
+          const mine = plan.applications.map((a) => `${a.year}-${a.month}:${a.amount}`).sort();
+          return JSON.stringify(theirs) === JSON.stringify(mine);
+        })()));
       if (twin) return { paymentId: twin.id };
       const inserted = insertRow("payments", {
         studentId: args.studentId, year: args.year, month: args.month, payDate: args.payDate,
@@ -1872,70 +2034,116 @@
         note: null, createdAt: nowMs(),
       });
       const paymentId = inserted.id;
+      if (plan) applyMonthlyPlanSA({ paymentId, studentId: args.studentId, payDate: args.payDate, plan });
+      applyMoraSA({ studentId: args.studentId, payDate: args.payDate, paymentId, amountMora: args.amountMora ?? 0, pendingMora: args.pendingMora ?? [] });
+      return { paymentId };
+    },
+    // Edición de un pago (P18, espejo del servidor): mismo modelo que
+    // registrar — primero se valida con la cobertura SIN este pago,
+    // después se revierten sus aplicaciones y moras (reconciliando
+    // estados de mes y sellos de mora) y se reaplica todo con los
+    // valores nuevos.
+    updatePayment: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      const settingsMap = getSettingsMap();
+      const history = parsePriceHistory(settingsMap);
+      const old = findRow("payments", args.paymentId);
+      if (!old) throw new Error("Ese pago ya no existe.");
+      const studentId = old.studentId;
+      const hasMonthly = args.concepts.includes("Mensualidad");
+      if (hasMonthly && (old.year == null || old.month == null)) {
+        throw new Error("Para cobrar la mensualidad hay que indicar el mes.");
+      }
+      const selected = args.selectedMonths && args.selectedMonths.length > 0 ? args.selectedMonths : null;
+      const allApps = DB.tables.paymentApplications.filter((a) => a.studentId === studentId);
+      const oldApps = allApps.filter((a) => a.paymentId === args.paymentId);
+      const appRows = allApps.filter((a) => a.paymentId !== args.paymentId);
+      const oldMora = DB.tables.moraPayments.filter((p) => p.paymentId === args.paymentId);
+      const msRowsRaw = DB.tables.monthStatus.filter((r) => r.studentId === studentId);
+      const ownMark = (r) => r.status === "Pagado" && r.payDate === old.payDate
+        && oldApps.some((a) => a.year === r.year && a.month === r.month);
+      const msRows = msRowsRaw.flatMap((r) => {
+        if (!ownMark(r)) return [r];
+        const cuotaM = priceForMonthSA(history, r.year, r.month).cuota;
+        const others = appRows
+          .filter((a) => a.year === r.year && a.month === r.month)
+          .reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+        if (cuotaM > 0 && others >= cuotaM) return [r];
+        return r.moraFrom ? [{ ...r, status: "En mora", payDate: null }] : [];
+      });
+      const appliedOf = (y, m) => {
+        const cuotaM = priceForMonthSA(history, y, m).cuota;
+        const ms = msRows.find((r) => r.year === y && r.month === m);
+        if (ms?.status === "Pagado") return cuotaM;
+        const sum = appRows
+          .filter((a) => a.year === y && a.month === m)
+          .reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+        return Math.min(cuotaM, sum);
+      };
+      const stu = DB.tables.students.find((s) => s.id === studentId);
+      const firstMonthStr = (stu?.entryDate ? stu.entryDate.slice(0, 7) : null)
+        ?? (stu ? isoFromTs(stu.createdAt).slice(0, 7) : null);
+      let monthlyMoney = 0;
+      let plan = null;
       if (hasMonthly) {
-        // Aplicación por meses: primero lo más antiguo que se deba y el
-        // excedente hacia los meses siguientes, cada uno a SU cuota.
-        // Vigencia (lote 2026-11-30, espejo del servidor): antes del
-        // mes de ingreso del estudiante no se aplica nada, SALVO al
-        // mes cobrado expresamente; y si ese mes es anterior al
-        // arranque contable, la aplicación empieza en él — ninguna
-        // compuerta de fecha pone en cero un pago real.
-        const stu = DB.tables.students.find((s) => s.id === args.studentId);
-        const firstMonthStr = (stu?.entryDate ? stu.entryDate.slice(0, 7) : null)
-          ?? (stu ? isoFromTs(stu.createdAt).slice(0, 7) : null);
-        const [fY = 0, fM = 0] = firstMonthStr ? firstMonthStr.split("-").map(Number) : [];
-        const beforeFirstMonth = (yy, mm) => firstMonthStr !== null && (yy < fY || (yy === fY && mm < fM));
-        const [csY = 2026, csM = 10] = String(settingsMap["cobros_start"] ?? "2026-10").split("-").map(Number);
-        let remaining = monthlyMoney;
-        // Inicio sin compuerta (espejo del servidor, corrección
-        // 2026-11-30): el mes MÁS TEMPRANO entre el arranque contable,
-        // el ingreso del estudiante y su registro real más antiguo
-        // (estado de mes o aplicación previa), con el único piso del
-        // septiembre que abre el ciclo de cobros_start.
-        const floorIdx = (csM >= 9 ? csY : csY - 1) * 12 + 8;
-        let startIdx = csY * 12 + (csM - 1);
-        const lowerStartTo = (yy, mm) => {
-          const i = yy * 12 + (mm - 1);
-          if (i < startIdx) startIdx = Math.max(i, floorIdx);
-        };
-        if (firstMonthStr) lowerStartTo(fY, fM);
-        for (const r of DB.tables.monthStatus) if (r.studentId === args.studentId) lowerStartTo(r.year, r.month);
-        for (const r of DB.tables.paymentApplications) if (r.studentId === args.studentId) lowerStartTo(r.year, r.month);
-        let y = Math.floor(startIdx / 12); let m = (startIdx % 12) + 1; let guard = 0;
-        if (y * 12 + m > args.year * 12 + args.month) { y = args.year; m = args.month; }
-        while (remaining > 0 && guard < 48) {
-          guard += 1;
-          const cuotaM = priceForMonthSA(history, y, m).cuota;
-          const due = beforeFirstMonth(y, m) && !(y === args.year && m === args.month)
-            ? 0
-            : cuotaM - appliedOf(y, m);
-          if (due > 0) {
-            const put = Math.min(remaining, due);
-            insertRow("paymentApplications", { paymentId, studentId: args.studentId, year: y, month: m, amount: put });
-            remaining -= put;
-            if (put >= due) {
-              const existing = DB.tables.monthStatus.find((r) => r.studentId === args.studentId && r.year === y && r.month === m);
-              if (existing) updateRow("monthStatus", existing.id, { status: "Pagado", payDate: args.payDate });
-              else insertRow("monthStatus", { studentId: args.studentId, year: y, month: m, status: "Pagado", payDate: args.payDate, moraFrom: null, moraTo: null });
+        const cuotaTarget = priceForMonthSA(history, old.year, old.month).cuota;
+        if (selected) {
+          for (const s of selected) {
+            const cuotaM = priceForMonthSA(history, s.year, s.month).cuota;
+            if (cuotaM > 0 && appliedOf(s.year, s.month) >= cuotaM) {
+              throw new Error("Uno de los meses marcados ya está pagado por completo: no se puede cobrar dos veces. Desmárcalo y sigue.");
             }
           }
-          m += 1;
-          if (m > 12) { m = 1; y += 1; }
+        } else if (appliedOf(old.year, old.month) >= cuotaTarget && cuotaTarget > 0) {
+          throw new Error("La mensualidad de ese mes ya está pagada: no se puede cobrar dos veces. Otros conceptos sí se pueden cobrar.");
         }
+        monthlyMoney = args.amountMonthly ?? cuotaTarget;
+        if (monthlyMoney <= 0) throw new Error("Escribe el monto de la mensualidad.");
+        plan = planForPaymentSA({
+          history, cobrosStart: String(settingsMap["cobros_start"] ?? "2026-10"), firstMonthStr,
+          appRows, msRows, studentId, targetYear: old.year, targetMonth: old.month,
+          amount: monthlyMoney, selected,
+        });
       }
-      let remaining = args.amountMora ?? 0;
-      for (const pm of args.pendingMora ?? []) {
-        if (remaining <= 0) break;
-        const pay = Math.min(remaining, pm.amount);
-        if (pay <= 0) continue;
-        insertRow("moraPayments", { studentId: args.studentId, originYear: pm.originYear, originMonth: pm.originMonth, amount: pay, payDate: args.payDate, paymentId });
-        remaining -= pay;
-        if (pay >= pm.amount) {
-          const msRow = DB.tables.monthStatus.find((m) => m.studentId === args.studentId && m.year === pm.originYear && m.month === pm.originMonth);
-          if (msRow) updateRow("monthStatus", msRow.id, { moraTo: args.payDate });
+      // Reversión: fuera las aplicaciones y moras de ESTE pago, con su
+      // reconciliación de estados de mes y sellos de mora.
+      for (const a of oldApps) deleteRow("paymentApplications", a.id);
+      for (const mp of oldMora) deleteRow("moraPayments", mp.id);
+      const restMora = DB.tables.moraPayments.filter((p) => p.studentId === studentId);
+      const affected = new Map();
+      for (const a of oldApps) affected.set(`${a.year}-${a.month}`, { year: a.year, month: a.month });
+      for (const mp of oldMora) affected.set(`${mp.originYear}-${mp.originMonth}`, { year: mp.originYear, month: mp.originMonth });
+      for (const { year: y, month: m } of affected.values()) {
+        const ms = msRowsRaw.find((r) => r.year === y && r.month === m);
+        if (!ms) continue;
+        const cuotaM = priceForMonthSA(history, y, m).cuota;
+        const coveredByOthers = appRows
+          .filter((a) => a.year === y && a.month === m)
+          .reduce((acc, a) => acc + (Number(a.amount) || 0), 0) >= cuotaM && cuotaM > 0;
+        const set = {};
+        if (ms.status === "Pagado" && ms.payDate === old.payDate && !coveredByOthers) {
+          if (ms.moraFrom) { set.status = "En mora"; set.payDate = null; }
+          else { deleteRow("monthStatus", ms.id); continue; }
         }
+        if (ms.moraTo === old.payDate) {
+          const moraPrice = priceForMonthSA(history, y, m).mora;
+          const moraPaid = restMora
+            .filter((p) => p.originYear === y && p.originMonth === m)
+            .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+          if (moraPaid < moraPrice) set.moraTo = null;
+        }
+        if (Object.keys(set).length > 0) updateRow("monthStatus", ms.id, set);
       }
-      return { paymentId };
+      updateRow("payments", args.paymentId, {
+        payDate: args.payDate, concepts: JSON.stringify(args.concepts),
+        uniformSub: args.uniformSub ?? null, method: args.method,
+        receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
+        amountMonthly: monthlyMoney, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
+      });
+      if (plan) applyMonthlyPlanSA({ paymentId: args.paymentId, studentId, payDate: args.payDate, plan });
+      applyMoraSA({ studentId, payDate: args.payDate, paymentId: args.paymentId, amountMora: args.amountMora ?? 0, pendingMora: args.pendingMora ?? [] });
+      return { paymentId: args.paymentId };
     },
     setMonthStatus: async (args) => {
       const info = requireSession(args.token);
