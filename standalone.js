@@ -67,6 +67,49 @@
     catch { return []; }
   }
   const normPersonName = (s) => String(s ?? "").toLowerCase().replace(/^profe\s+/i, "").trim();
+  // ── IDENTIDAD POR CONTENIDO (auditoría 2026-11-30, S-1) ──────────────
+  // Un mismo estudiante (y una misma maestra) no puede existir dos veces:
+  // además del uid, cada registro tiene una CLAVE NATURAL estable que se
+  // calcula SOLO de su contenido — nombre normalizado (sin acentos, sin
+  // «Profe», espacios colapsados) + grado + sección + tanda + fecha de
+  // ingreso en estudiantes; nombre normalizado en maestras. La clave se
+  // usa en TODAS las puertas: fusión al bajar/subir, migración C-2,
+  // restauración de respaldos, importación y restablecimiento.
+  const stripAccents = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const normKeyText = (s) => stripAccents(String(s ?? "").toLowerCase()).replace(/\s+/g, " ").trim();
+  function studentNaturalKey(r) {
+    return [
+      normKeyText(`${r?.firstNames ?? ""} ${r?.lastNames ?? ""}`),
+      normKeyText(r?.grade ?? ""), normKeyText(r?.section ?? "A"), normKeyText(r?.tanda ?? ""),
+      r?.entryDate ?? "",
+    ].join("|");
+  }
+  function teacherNaturalKey(r) {
+    return normKeyText(String(r?.name ?? "").replace(/^profe\s+/i, ""));
+  }
+  // uid DETERMINISTA desde una semilla de contenido (cyrb53 doble): dos
+  // equipos que restauran el MISMO respaldo sin uid acuñan LA MISMA
+  // identidad para el mismo registro, así que al sincronizar convergen a
+  // UN documento en vez de multiplicarse (la raíz de los 236).
+  function stableUid(seed) {
+    const h = (str, s) => {
+      let h1 = 0xdeadbeef ^ s, h2 = 0x41c6ce57 ^ s;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+    };
+    const raw = (h(seed, 11) + h(seed, 77) + h(seed, 131)).slice(0, 32);
+    const variant = (8 + (parseInt(raw.slice(16, 17), 16) % 4)).toString(16);
+    return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variant}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
+  }
+  const naturalUidFor = (table, row) => table === "students"
+    ? stableUid(`student:${studentNaturalKey(row)}`)
+    : table === "teachers" ? stableUid(`teacher:${teacherNaturalKey(row)}`) : null;
   function schoolYearForISO(iso) {
     const y = Number(String(iso).slice(0, 4)); const m = Number(String(iso).slice(5, 7));
     const start = m >= 9 ? y : y - 1;
@@ -147,7 +190,24 @@
   function emptyDb() {
     const tables = {}; const seq = {};
     for (const t of TABLES) { tables[t] = []; seq[t] = 0; }
-    return { tables, seq, tombstones: [] };
+    // S-4 (auditoría 2026-11-30): las marcas de agua de bajada y las
+    // banderas de migración viven DENTRO de la misma base (IndexedDB),
+    // no en localStorage: dos almacenes que se pierden por separado
+    // dejaban equipos con tablas vacías y marcas altas (los datos
+    // «desaparecían» en ese equipo). `cloudAlerts` guarda las alertas de
+    // la nube SOLO para mostrarlas (B4: jamás alimentan el bloqueo).
+    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {} };
+  }
+  // Banderas de pasos únicos (migraciones, deduplicación): viven en la
+  // base; el localStorage heredado se respeta como respaldo de lectura.
+  function getFlag(name) {
+    if (DB?.flags && DB.flags[name]) return true;
+    try { return !!localStorage.getItem(name); } catch { return false; }
+  }
+  function setFlag(name) {
+    if (DB) { if (!DB.flags) DB.flags = {}; DB.flags[name] = 1; }
+    try { localStorage.setItem(name, "1"); } catch { /* la base manda */ }
+    scheduleSave();
   }
   function nextId(table) { DB.seq[table] = (DB.seq[table] ?? 0) + 1; return DB.seq[table]; }
   // C-2 (consolidación 29-11-2026): identidad UNIVERSAL. El id numérico
@@ -159,12 +219,17 @@
   // distintos jamás comparten documento. Las tablas de clave natural
   // compuesta (asistencia, notas, cobros por mes, materiales,
   // entendidos, conteos) no lo necesitan: su clave ya es universal.
-  const UID_TABLES = new Set(["teachers", "students", "achievements", "scheduleEntries", "calendarEvents", "crmProspects", "importRows", "staffMembers", "payments", "moraPayments", "paymentApplications"]);
+  const UID_TABLES = new Set(["teachers", "students", "achievements", "scheduleEntries", "calendarEvents", "crmProspects", "importRows", "staffMembers", "payments", "moraPayments", "paymentApplications", "historyLog"]);
   function insertRow(table, row) {
     if (row.id == null) row.id = nextId(table);
     else DB.seq[table] = Math.max(DB.seq[table] ?? 0, row.id);
     if (row.updatedAt == null) row.updatedAt = nowMs();
-    if (UID_TABLES.has(table) && row.uid == null) row.uid = crypto.randomUUID();
+    if (UID_TABLES.has(table) && row.uid == null) {
+      // Estudiantes y maestras nacen con identidad POR CONTENIDO (S-1):
+      // el mismo registro creado/restaurado en dos equipos recibe el
+      // MISMO uid en ambos, y la nube lo guarda una sola vez.
+      row.uid = naturalUidFor(table, row) ?? crypto.randomUUID();
+    }
     DB.tables[table].push(row);
     markDirty(table, row.id);
     return row;
@@ -262,6 +327,67 @@
     const ok = await idbSet("db", raw);
     if (!ok) { try { localStorage.setItem(LS_KEY, raw); } catch { /* sin espacio: sigue en memoria */ } }
   }
+  // AUTO-SANEO DE LA COLA (auditoría 2026-11-30, S-5): la cola guardada
+  // en la foto se compacta AL CARGAR, antes de cualquier subida: fuera
+  // las claves malformadas, las de tablas que ya no sincronizan, las
+  // «del:» sin tumba que las respalde, las de registros que ya no
+  // existen (zombis) y las duplicadas del mismo registro (la forma
+  // numérica y la forma uid cuentan una sola vez). Una base enferma con
+  // ~25 mil claves queda reducida a su trabajo real antes de subir.
+  let queueSanitizeReport = null;
+  function sanitizeDirtyQueue() {
+    if (!DB) return;
+    const before = dirty.size;
+    if (before === 0) { queueSanitizeReport = { before: 0, after: 0 }; return; }
+    const kept = new Set();
+    const canonicalSeen = new Set();
+    for (const key of [...dirty]) {
+      if (key === "settings:general" || key === "calendarCategories:all" || key === "studentMaterials:all") { kept.add(key); continue; }
+      if (key.startsWith("del:")) {
+        const [, table, idStr] = key.split(":");
+        const hasTomb = idStr?.startsWith("u")
+          ? DB.tombstones.some((t) => t.table === table && t.uid === idStr.slice(1))
+          : DB.tombstones.some((t) => t.table === table && String(t.id) === idStr);
+        if (hasTomb) kept.add(key);
+        continue;
+      }
+      const idx = key.indexOf(":");
+      if (idx < 1) continue; // malformada
+      const table = key.slice(0, idx);
+      const rest = key.slice(idx + 1);
+      const map = mapFor(table);
+      if (!map) continue; // tabla que ya no sincroniza como viva
+      const rows = DB.tables[table] ?? [];
+      let row = null;
+      if (rest.startsWith("u")) row = rows.find((r) => r.uid === rest.slice(1)) ?? null;
+      else if (map.table === "studentMaterials") row = rows.find((r) => String(r.studentId) === rest) ?? null;
+      else if (map.findBy) row = rows.find((r) => String(map.keyOf(r)) === rest) ?? rows.find((r) => String(r.id) === rest) ?? null;
+      else row = rows.find((r) => String(r.id) === rest) ?? null;
+      if (!row) continue; // zombi: el registro ya no existe en este equipo
+      const canonical = dirtyKeyFor(table, row.id);
+      if (canonicalSeen.has(canonical)) continue; // duplicada del mismo registro
+      canonicalSeen.add(canonical);
+      kept.add(canonical);
+    }
+    dirty.clear();
+    for (const k of kept) dirty.add(k);
+    queueSanitizeReport = { before, after: dirty.size };
+    if (dirty.size !== before) scheduleSave();
+  }
+  // PODA SEGURA DE TUMBAS (I-2): las tumbas confirmadas se retiran al
+  // subir (ver pushDirty); aquí se podan solo las de más de 30 días que
+  // ya no tienen ninguna subida pendiente que las respalde.
+  function pruneTombstones() {
+    if (!DB || !Array.isArray(DB.tombstones)) return;
+    const cutoff = nowMs() - 30 * 24 * 3600 * 1000;
+    const pendingDel = new Set([...dirty].filter((k) => k.startsWith("del:")));
+    DB.tombstones = DB.tombstones.filter((t) => {
+      if ((t.updatedAt ?? 0) >= cutoff) return true;
+      const keyUid = t.uid ? `del:${t.table}:u${t.uid}` : null;
+      const keyId = `del:${t.table}:${t.id}`;
+      return (keyUid !== null && pendingDel.has(keyUid)) || pendingDel.has(keyId);
+    });
+  }
   let dbReadyResolve;
   const dbReady = new Promise((r) => { dbReadyResolve = r; });
   (async function initDb() {
@@ -274,12 +400,31 @@
     if (!DB || typeof DB !== "object" || !DB.tables) DB = emptyDb();
     for (const t of TABLES) { if (!Array.isArray(DB.tables[t])) DB.tables[t] = []; if (typeof DB.seq[t] !== "number") DB.seq[t] = DB.tables[t].reduce((m, r) => Math.max(m, r.id ?? 0), 0); }
     if (!Array.isArray(DB.tombstones)) DB.tombstones = [];
+    if (!DB.pullWm || typeof DB.pullWm !== "object") DB.pullWm = {};
+    if (!DB.flags || typeof DB.flags !== "object") DB.flags = {};
+    if (!DB.cloudAlerts || typeof DB.cloudAlerts !== "object") DB.cloudAlerts = {};
+    // Migración S-4: las marcas de agua heredadas de localStorage se
+    // adoptan una sola vez (la mayor de cada colección) y desde aquí
+    // viven en la base; la variable del motor apunta al objeto de la base.
+    try {
+      const legacyWm = JSON.parse(localStorage.getItem("mge_pullwm_v1") ?? "{}");
+      if (legacyWm && typeof legacyWm === "object") {
+        for (const [k, v] of Object.entries(legacyWm)) {
+          if (typeof v === "number" && (DB.pullWm[k] ?? 0) < v) DB.pullWm[k] = v;
+        }
+      }
+    } catch { /* sin marcas heredadas */ }
+    pullWm = DB.pullWm;
     // La cola de subida guardada en la foto vuelve a la memoria: es el
     // trabajo que quedó pendiente al cerrar/recargar (ver persistDb).
     if (Array.isArray(DB.pending)) {
       for (const k of DB.pending) if (typeof k === "string") dirty.add(k);
     }
     delete DB.pending;
+    // La cola se AUTO-SANEA al cargar (S-5) y las tumbas viejas sin
+    // respaldo se podan (I-2) antes de que nada intente subir.
+    sanitizeDirtyQueue();
+    pruneTombstones();
     // Reparación (corrección P13/P14): una versión anterior fusionaba los
     // documentos de la colección compartida «pagos» sin distinguir el
     // tipo, y una mora podía colarse como fila de pago sin montos
@@ -1108,13 +1253,58 @@
       .filter((c) => c.userId === userId)
       .map((c) => ({ salt: c.salt, hash: c.hash, usedAt: c.usedAt ?? null }));
   }
-  async function pushRecoveryToDoc(username, userId) {
-    if (cloud.mode !== "cloud" || !cloud.fs) return;
+  async function pushRecoveryToDoc(username, userId, onlyIfDiffers = false) {
+    if (cloud.mode !== "cloud" || !cloud.fs) return false;
     try {
+      const mine = recoverySetForDoc(userId);
+      if (onlyIfDiffers) {
+        // Auto-sanación sin ruido y sin disputas: si la nube YA guarda
+        // un juego, ese manda y no se escribe nada (un ingreso correcto
+        // no genera escrituras en círculo, y el juego de un equipo no
+        // pisa el que la administradora generó en otro). Solo se
+        // escribe cuando a la nube le FALTA el juego: ese era el
+        // empuje fallido que esta sanación repara.
+        const snap = await cloud.fs.collection("credenciales").doc(username).get();
+        const theirs = snap?.exists && Array.isArray(snap.data().recovery) ? snap.data().recovery : null;
+        if (theirs !== null && theirs.length > 0) return true;
+      }
       await cloud.fs.collection("credenciales").doc(username).set(
-        { recovery: recoverySetForDoc(userId), updatedAt: nowMs() }, { merge: true },
+        { recovery: mine, updatedAt: nowMs() }, { merge: true },
       );
-    } catch { /* sin red o sin permiso: el juego local sigue valiendo en este equipo */ }
+      return true;
+    } catch { /* sin red o sin permiso: el juego local sigue valiendo en este equipo */ return false; }
+  }
+  // ── CANJES (R-1, rediseño de la plomería sin lectura abierta) ───────
+  // La entrada con provisional y el canje de códigos ya NO leen el
+  // documento «credenciales» de nadie (su lectura quedó cerrada a la
+  // administradora y a la propia cuenta): cada secreto de un solo uso
+  // vive en un documento de la colección «canjes» DIRECCIONADO POR LA
+  // HUELLA DEL PROPIO SECRETO — sha256(tipo|usuario|secreto). Conocer
+  // la dirección exige conocer el secreto; la colección no se puede
+  // listar sin ser administradora, así que no hay nada que atacar fuera
+  // de línea. El documento solo dice a qué cuenta pertenece el canje y
+  // si ya se usó; usarlo lo quema (usedAt) en el acto.
+  const canjeIdFor = (kind, username, secret) => sha256Hex(`${kind}|${username}|${secret}`);
+  async function createCanje(kind, username, user, secret) {
+    const id = await canjeIdFor(kind, username, secret);
+    await cloud.fs.collection("canjes").doc(id).set({
+      username, uid: user.uid ?? null, name: user.name ?? username,
+      roles: parseArr(user.roles), kind, usedAt: null,
+      createdAt: nowMs(), updatedAt: nowMs(),
+    });
+    return id;
+  }
+  // Canjes de un juego de códigos recién generado (el texto plano solo
+  // existe en este instante): uno por código, para canjearlo también en
+  // una instalación limpia, sin espejo local previo.
+  async function pushRecoveryCanjes(username, user, plains) {
+    if (cloud.mode !== "cloud" || !cloud.fs) return false;
+    try {
+      for (const plain of plains) {
+        await createCanje("rec", username, user, normalizeRecoveryCode(plain));
+      }
+      return true;
+    } catch { return false; }
   }
 
   function toStudentOut(s, teachers, window) {
@@ -1359,7 +1549,13 @@
     const visibleStudents = (role === "Administradora" || role === "Directora" || role === "Coordinadora")
       ? allStudents
       : allStudents.filter((s) => (ownIds ?? []).includes(s.id));
-    const studentsOut = visibleStudents.map((s) => toStudentOut(s, teacherRows, windows.get(s.id)));
+    // R-3: la coordinadora jamás recibe el teléfono del tutor en los
+    // datos (su lista baja de la vista reducida; esto es la segunda
+    // puerta, por si este equipo guardaba copias completas de antes).
+    const studentsOut = visibleStudents.map((s) => {
+      const out = toStudentOut(s, teacherRows, windows.get(s.id));
+      return role === "Coordinadora" ? { ...out, guardianPhone: null } : out;
+    });
     const visibleIds = new Set(studentsOut.map((s) => s.id));
     const teacherOut = teacherRows.map((t) => {
       const groups = teacherGroups(t);
@@ -1413,8 +1609,28 @@
     const userRows = role === "Administradora" && allUserRows ? allUserRows.filter((u) => u.status === "activa") : null;
     const pendingUserRows = allUserRows ? allUserRows.filter((u) => u.status === "pendiente") : null;
     const activeCounts = allUserRows ? activeRoleCounts() : null;
-    const failedRows = role === "Administradora"
-      ? [...DB.tables.failedLogins].sort((a, b) => b.lastAt - a.lastAt).filter((f) => f.attempts >= 2) : null;
+    // B4: la lista de alertas que VE la administradora combina los
+    // intentos de ESTE equipo (tabla local) con los de la nube (otros
+    // equipos, DB.cloudAlerts): por usuario manda el registro más
+    // reciente para el conteo mostrado, pero «locked» se calcula SOLO
+    // con los intentos de este equipo — el bloqueo no viaja.
+    const failedRows = role === "Administradora" ? (() => {
+      const byUser = new Map();
+      for (const f of DB.tables.failedLogins) {
+        byUser.set(f.username, {
+          username: f.username, accountExists: f.accountExists, attempts: f.attempts, lastAt: f.lastAt,
+          locked: f.attempts >= 5 && nowMs() - f.lastAt < 15 * 60 * 1000,
+        });
+      }
+      for (const c of Object.values(DB.cloudAlerts ?? {})) {
+        const cur = byUser.get(c.username);
+        if (!cur) byUser.set(c.username, { username: c.username, accountExists: c.accountExists, attempts: c.attempts, lastAt: c.lastAt, locked: false });
+        else if ((c.lastAt ?? 0) > (cur.lastAt ?? 0)) {
+          cur.accountExists = c.accountExists; cur.attempts = c.attempts; cur.lastAt = c.lastAt;
+        }
+      }
+      return [...byUser.values()].sort((a, b) => b.lastAt - a.lastAt).filter((f) => f.attempts >= 2);
+    })() : null;
     const staffRows = role === "Administradora" ? [...DB.tables.staffMembers].sort((a, b) => String(a.name).localeCompare(String(b.name))) : null;
     // FUENTE ÚNICA DE CONTEOS (regla de la dueña, mge-v13): ningún
     // contador vinculado a estudiantes sale de una tabla guardada por
@@ -1505,7 +1721,9 @@
         return {
           username: f.username, accountExists: f.accountExists === 1, attempts: f.attempts, lastAt: f.lastAt,
           dismissible: !acct || acct.status === "pendiente",
-          locked: f.attempts >= 5 && nowMs() - f.lastAt < 15 * 60 * 1000,
+          // B4: el bloqueo mostrado es SOLO el de este equipo (la fila
+          // combinada ya lo trae calculado así en failedRows).
+          locked: f.locked === true,
         };
       }) : null,
       staff: staffRows ? staffRows.map((m) => ({ id: m.id, name: m.name, role: m.role, userId: m.userId ?? null })) : null,
@@ -1698,10 +1916,15 @@
       if (!row) throw new Error("La fila ya no está pendiente.");
       const p = JSON.parse(row.payload);
       const missing = parseArr(row.missing).filter((f) => ["firstNames", "lastNames", "sex", "grade", "tanda", "entryDate"].includes(f));
-      const norm = (s) => String(s ?? "").toLowerCase().trim();
-      const dup = DB.tables.students.find(
-        (s) => norm(`${s.firstNames} ${s.lastNames}`) === norm(`${p["firstNames"] ?? ""} ${p["lastNames"] ?? ""}`) && s.grade === p["grade"] && s.tanda === p["tanda"],
-      );
+      // S-1: la puerta de importación usa la MISMA clave natural que
+      // todas las demás (nombre normalizado + grado + sección + tanda +
+      // fecha de ingreso): lo que ya está en la lista no entra dos veces.
+      const candidateKey = studentNaturalKey({
+        firstNames: p["firstNames"] ?? "", lastNames: p["lastNames"] ?? "",
+        grade: p["grade"] ?? "", section: p["section"] ?? "A", tanda: p["tanda"] ?? "",
+        entryDate: p["entryDate"] || null,
+      });
+      const dup = DB.tables.students.find((s) => studentNaturalKey(s) === candidateKey);
       if (dup) {
         updateRow("importRows", args.id, { status: "duplicado" });
         return { studentId: dup.id, duplicate: true, missing: [] };
@@ -2637,6 +2860,19 @@
         restoredTables.push(name);
         restored += rows.length;
       }
+      // S-1: las identidades de la restauración salen ESTABLES y
+      // ÚNICAS — a cada estudiante/maestra sin uid se le asigna el uid
+      // DETERMINISTA de su contenido (el respaldo de 127 no trae uid:
+      // dos equipos que restauran el MISMO respaldo acuñan las MISMAS
+      // identidades, no una por equipo) y las copias del mismo registro
+      // dentro del propio respaldo se colapsan en una sola, con sus
+      // datos hijos re-apuntados, antes de reconciliar con la nube.
+      for (const t of ["students", "teachers"]) {
+        if (!restoredTables.includes(t)) continue;
+        for (const r of DB.tables[t]) if (!r.uid) r.uid = naturalUidFor(t, r);
+      }
+      if (restoredTables.includes("students")) dedupByNaturalKey("students", false);
+      if (restoredTables.includes("teachers")) dedupByNaturalKey("teachers", false);
       if (restored === 0) throw new Error("Ese archivo no trae datos del colegio para restaurar.");
       // Reconciliación con la nube: solo entra en la cola de subida lo
       // REALMENTE distinto — la fila restaurada que la nube no tiene, o
@@ -2746,6 +2982,9 @@
       active: cloud.sessionActiva,
       pending: dirty.size,
       lastError: cloud.lastPushError,
+      // S-5: cuántas claves traía la cola al cargar y cuántas quedaron
+      // tras el auto-saneo (el trabajo real); null si aún no se cargó.
+      queueSanitized: queueSanitizeReport,
     };
   }
   function cloudConfigured() {
@@ -2863,17 +3102,26 @@
     try { await cloud.fs.collection("alertas").doc(String(username).toLowerCase()).delete(); } catch { /* noop */ }
   };
   async function pullAlerts() {
+    // B4 (auditoría 2026-11-30, A-3): las alertas de la nube alimentan
+    // SOLO la visualización en «Roles y personal» — viven en
+    // DB.cloudAlerts, jamás en la tabla failedLogins que BLOQUEA. El
+    // bloqueo de 15 minutos cuenta únicamente los intentos hechos en
+    // ESTE equipo; que entre dos equipos se junten 5 intentos ya no
+    // bloquea a la administradora en el suyo. Y al no tocar la tabla
+    // local, desaparece la carrera clearAlert/pullAlerts (limpiar la
+    // alerta al entrar bien ya no puede «resucitar» con la bajada).
     try {
       const snap = await cloud.fs.collection("alertas").get();
-      const seen = new Set();
+      const fresh = {};
       for (const d of snap.docs) {
         const data = d.data();
-        seen.add(d.id);
-        const local = DB.tables.failedLogins.find((f) => f.username === d.id);
-        if (!local) DB.tables.failedLogins.push({ username: d.id, accountExists: data.accountExists ? 1 : 0, attempts: data.attempts ?? 1, lastAt: data.lastAt ?? nowMs(), updatedAt: data.updatedAt ?? nowMs() });
-        else if ((data.updatedAt ?? 0) > (local.updatedAt ?? 0)) Object.assign(local, { accountExists: data.accountExists ? 1 : 0, attempts: data.attempts ?? local.attempts, lastAt: data.lastAt ?? local.lastAt, updatedAt: data.updatedAt });
+        fresh[d.id] = {
+          username: d.id, accountExists: data.accountExists ? 1 : 0,
+          attempts: data.attempts ?? 1, lastAt: data.lastAt ?? nowMs(),
+          updatedAt: data.updatedAt ?? nowMs(),
+        };
       }
-      DB.tables.failedLogins = DB.tables.failedLogins.filter((f) => seen.has(f.username) || (f.updatedAt ?? 0) > 0);
+      DB.cloudAlerts = fresh;
       scheduleSave();
     } catch { /* la administradora no tiene permiso o no hay red */ }
   }
@@ -2894,8 +3142,8 @@
     return s?.uid ?? null;
   }
   const CLOUD_MAP = [
-    { table: "teachers", col: "maestras", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "students", col: "estudiantes", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
+    { table: "teachers", col: "maestras", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, naturalKey: (r) => teacherNaturalKey(r), fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "students", col: "estudiantes", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, naturalKey: (r) => studentNaturalKey(r), fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
     { table: "attendance", col: "asistencia", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "monthStatus", col: "cobros", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId) }) },
     { table: "payments", col: "pagos", docId: (r) => `p${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
@@ -2911,14 +3159,26 @@
     // P6: el historial lleva su grupoKey (del grupo destino, o del de
     // origen si no hay destino) para que las reglas de la nube lo acoten
     // a la maestra TITULAR de ese grupo.
-    { table: "historyLog", col: "historial", docId: (r) => String(r.id), keyOf: (r) => r.id, fields: (r) => { const g = parseGroupLabel(r.toGroup) ?? parseGroupLabel(r.fromGroup); return { ...stripLocal(r), grupoKey: g ? `${g.grade}|${g.section}|${g.tanda}` : "" }; } },
+    // I-1: el historial se nombra por su UID, no por el número local:
+    // dos equipos ya no se pisan la «entrada n.º 5» del otro.
+    { table: "historyLog", col: "historial", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => { const g = parseGroupLabel(r.toGroup) ?? parseGroupLabel(r.fromGroup); return { ...stripLocal(r), grupoKey: g ? `${g.grade}|${g.section}|${g.tanda}` : "" }; } },
     // P3: entendidos por persona (docId «usuario__evento»): cada quien
     // sincroniza SOLO los suyos; las reglas lo exigen igual.
     { table: "reminderAcks", col: "entendidos", docId: (r) => `${r.username}__${r.eventId}`, keyOf: (r) => `${r.username}|${r.eventId}`, findBy: (rows, d) => rows.find((r) => r.username === d.username && r.eventId === d.eventId), fields: (r) => ({ ...stripLocal(r) }) },
     { table: "importRows", col: "importaciones", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "teacherEnrollments", col: "matriculas", docId: (r) => `${r.teacherName}__${r.tanda}`, keyOf: (r) => `${r.teacherName}|${r.tanda}`, findBy: (rows, d) => rows.find((r) => r.teacherName === d.teacherName && r.tanda === d.tanda), fields: (r) => ({ ...stripLocal(r) }) },
+    // I-5: «teacherEnrollments» (colección «matriculas») YA NO se
+    // sincroniza como tabla viva: los conteos por maestra se DERIVAN de
+    // la lista de estudiantes en cada equipo (fuente única, mge-v13) y
+    // nadie la lee como fuente. La tabla local se conserva por
+    // compatibilidad, pero no baja ni sube: ni cuota ni conflictos.
     { table: "staffMembers", col: "personal", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
   ];
+  // R-3 (M-4): vista reducida de estudiantes para la Coordinadora —
+  // mismos documentos SIN teléfono del tutor (Firestore no oculta
+  // campos sueltos: la vista es otra colección). La escriben solo
+  // gestión (espejo al subir cada estudiante); la Coordinadora baja de
+  // aquí en vez de la colección completa.
+  const STUDENTS_PUBLIC_MAP = { table: "students", col: "estudiantesPublicos", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, naturalKey: (r) => studentNaturalKey(r), fields: (r) => { const f = { ...stripLocal(r), grupoKey: grupoKeyOf(r) }; delete f.guardianPhone; return f; } };
   function stripLocal(r) {
     const { updatedAt, ...rest } = r;
     void updatedAt;
@@ -2951,6 +3211,17 @@
     }
     let local = null;
     if (map.findBy) local = map.findBy(rows, fields) ?? null;
+    // S-1: identidad por CONTENIDO — un documento con la misma clave
+    // natural que una fila local ES el mismo estudiante/maestra aunque
+    // traiga otro uid (otra «generación» de identidad): se fusiona en la
+    // fila y la identidad perdedora queda condenada a tumba, para que
+    // la nube también converja a UN solo documento por registro.
+    let identityClash = false;
+    if (!local && map.naturalKey) {
+      const nk = map.naturalKey(fields);
+      local = rows.find((r) => map.naturalKey(r) === nk) ?? null;
+      if (local && fields.uid && local.uid && fields.uid !== local.uid) identityClash = true;
+    }
     // C-2: la identidad en la nube es el uid. Se busca primero por uid y
     // luego por el docId calculado (uid, o el legado numérico en filas
     // aún sin uid). El legado por número SOLO casa con filas que todavía
@@ -3020,10 +3291,24 @@
     if (local) {
       if (remoteUpdated > (local.updatedAt ?? 0)) {
         const keepId = local.id;
+        if (identityClash) {
+          // Gana el documento remoto: el docId-uid local anterior es la
+          // identidad perdedora — queda condenado para que la nube lo
+          // marque borrado y no resucite como copia.
+          DB.tombstones.push({ table: map.table, id: local.id, docId: map.docId(local), uid: local.uid, updatedAt: nowMs() });
+          dirty.add(`del:${map.table}:u${local.uid}`);
+        }
         Object.assign(local, fields, { updatedAt: remoteUpdated });
         if (keepId != null) local.id = keepId;
         scheduleSave();
         return true;
+      }
+      if (identityClash) {
+        // Gana la fila local: el documento remoto es la copia perdedora
+        // y queda condenado igual (la nube converge a un documento).
+        DB.tombstones.push({ table: map.table, id: local.id, docId, uid: fields.uid, updatedAt: nowMs() });
+        dirty.add(`del:${map.table}:u${fields.uid}`);
+        scheduleSave();
       }
       return false;
     }
@@ -3046,6 +3331,107 @@
     scheduleSave();
     return true;
   }
+  // ── DEDUPLICACIÓN POR CONTENIDO (S-1) ───────────────────────────────
+  // Colapsa las copias del mismo estudiante/maestra conservando el
+  // registro MÁS COMPLETO (un registro real pesa más que uno de ejemplo;
+  // ante empate gana el más reciente): los datos hijos de las copias
+  // perdedoras se re-apuntan a la conservada (sin duplicar los que la
+  // conservada ya tiene) y las perdedoras se borran — con tumba cuando
+  // la pasada corre contra la nube, para que no resuciten en ningún
+  // equipo. Devuelve cuántas copias se colapsaron.
+  function rowCompleteness(r) {
+    let n = r?.isExample === 1 ? 0 : 1000;
+    for (const v of Object.values(r ?? {})) {
+      if (v !== null && v !== "" && v !== "[]" && v !== 0) n += 1;
+    }
+    return n;
+  }
+  function pickKeeper(group) {
+    let best = null;
+    for (const r of group) {
+      if (!best) { best = r; continue; }
+      const c = rowCompleteness(r) - rowCompleteness(best);
+      if (c > 0 || (c === 0 && (r.updatedAt ?? 0) > (best.updatedAt ?? 0))) best = r;
+    }
+    return best;
+  }
+  const STUDENT_CHILD_TABLES = ["attendance", "monthStatus", "payments", "moraPayments", "paymentApplications", "achievements", "grades"];
+  function childNaturalKey(table, r) {
+    if (table === "attendance") return `${r.date}`;
+    if (table === "monthStatus") return `${r.year}|${r.month}`;
+    if (table === "grades") return `${r.subject}|${r.period}`;
+    return null;
+  }
+  function collapseStudentCopies(loser, keeper, withDelete) {
+    for (const t of STUDENT_CHILD_TABLES) {
+      for (const child of [...DB.tables[t]]) {
+        if (child.studentId !== loser.id) continue;
+        const ck = childNaturalKey(t, child);
+        const clash = ck !== null && DB.tables[t].some((o) => o.studentId === keeper.id && childNaturalKey(t, o) === ck);
+        if (clash) {
+          if (withDelete) deleteRow(t, child.id);
+          else DB.tables[t].splice(DB.tables[t].indexOf(child), 1);
+        } else if (withDelete) updateRow(t, child.id, { studentId: keeper.id });
+        else child.studentId = keeper.id;
+      }
+    }
+    for (const m of [...DB.tables.studentMaterials]) {
+      if (m.studentId !== loser.id) continue;
+      const keeperHas = DB.tables.studentMaterials.some((o) => o.studentId === keeper.id);
+      if (keeperHas) {
+        if (withDelete) deleteRow("studentMaterials", m.studentId);
+        else DB.tables.studentMaterials.splice(DB.tables.studentMaterials.indexOf(m), 1);
+      } else if (withDelete) {
+        m.studentId = keeper.id; m.updatedAt = nowMs();
+        dirty.add(`studentMaterials:${keeper.id}`);
+        scheduleSave();
+      } else m.studentId = keeper.id;
+    }
+    if (withDelete) deleteRow("students", loser.id);
+    else { const i = DB.tables.students.indexOf(loser); if (i !== -1) DB.tables.students.splice(i, 1); }
+  }
+  function dedupByNaturalKey(table, withDelete) {
+    const keyOf = table === "students" ? studentNaturalKey : teacherNaturalKey;
+    const groups = new Map();
+    for (const r of DB.tables[table]) {
+      const k = keyOf(r);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
+    let collapsed = 0;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const keeper = pickKeeper(group);
+      if (!keeper) continue;
+      for (const loser of group) {
+        if (loser === keeper) continue;
+        if (table === "students") collapseStudentCopies(loser, keeper, withDelete);
+        else {
+          // Maestras: lo que cuelga del nombre (bloques de horario y
+          // conteos) pasa al nombre conservado, y la vinculación de
+          // cuenta también si la conservada no tiene la suya.
+          for (const e of [...DB.tables.scheduleEntries]) {
+            if (e.teacherName === loser.name && loser.name !== keeper.name) {
+              if (withDelete) updateRow("scheduleEntries", e.id, { teacherName: keeper.name });
+              else e.teacherName = keeper.name;
+            }
+          }
+          for (const e of [...DB.tables.teacherEnrollments]) {
+            if (e.teacherName === loser.name && loser.name !== keeper.name) e.teacherName = keeper.name;
+          }
+          if (loser.userId && !keeper.userId) {
+            if (withDelete) updateRow("teachers", keeper.id, { userId: loser.userId });
+            else keeper.userId = loser.userId;
+          }
+          if (withDelete) deleteRow("teachers", loser.id);
+          else { const i = DB.tables.teachers.indexOf(loser); if (i !== -1) DB.tables.teachers.splice(i, 1); }
+        }
+        collapsed += 1;
+      }
+      if (withDelete) markDirty(table, keeper.id);
+    }
+    return collapsed;
+  }
   function notifyUiRefresh() {
     try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
   }
@@ -3055,9 +3441,11 @@
   // pide solo lo cambiado desde entonces, con 60 s de solape por los
   // relojes distintos entre equipos. Un equipo al día ya no re-lee el
   // colegio entero en cada bajada ni en cada refresco de 30 s.
+  // S-4: `pullWm` APUNTA al objeto guardado dentro de la base (initDb lo
+  // enlaza): marcas y datos comparten almacén y destino. Guardar las
+  // marcas = guardar la base (persistDb las lleva en la misma foto).
   let pullWm = {};
-  try { pullWm = JSON.parse(localStorage.getItem("mge_pullwm_v1") ?? "{}") ?? {}; } catch { pullWm = {}; }
-  function savePullWm() { try { localStorage.setItem("mge_pullwm_v1", JSON.stringify(pullWm)); } catch { /* sin almacenamiento: se baja completo */ } }
+  function savePullWm() { scheduleSave(); }
   async function pullCollection(map, myGroups, forceFull = false, wantDocs = false) {
     if (cloud.mode !== "cloud" || !cloud.fs) return null;
     let q = cloud.fs.collection(map.col);
@@ -3104,7 +3492,7 @@
     if (changed) notifyUiRefresh();
     return { seen, full: wm === 0, docs };
   }
-  async function pullAll(role, teacherRec) {
+  async function pullAll(role, teacherRec, forceFull = false) {
     if (cloud.mode !== "cloud") return;
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
@@ -3112,14 +3500,16 @@
     let studentPullFull = false; // ¿la bajada de estudiantes fue COMPLETA?
     const pushJob = (map, groups) => {
       if (map.table === "students") {
-        jobs.push(pullCollection(map, groups).then((res) => { if (res?.seen) studentCloudIds = res.seen; if (res?.full) studentPullFull = true; }).catch(() => {}));
+        jobs.push(pullCollection(map, groups, forceFull).then((res) => { if (res?.seen) studentCloudIds = res.seen; if (res?.full) studentPullFull = true; }).catch(() => {}));
       } else {
-        jobs.push(pullCollection(map, groups).catch(() => {}));
+        jobs.push(pullCollection(map, groups, forceFull).catch(() => {}));
       }
     };
     for (const map of CLOUD_MAP) {
       if (role === "Coordinadora" && ["estudiantes", "asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones"].includes(map.col)) {
-        if (map.col === "estudiantes") pushJob(map, null);
+        // R-3 (M-4): la coordinadora baja la VISTA REDUCIDA de
+        // estudiantes (sin teléfono del tutor), nunca la completa.
+        if (map.col === "estudiantes") pushJob(STUDENTS_PUBLIC_MAP, null);
         continue;
       }
       if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
@@ -3161,7 +3551,14 @@
         const names = Array.isArray(data.names) ? data.names : [];
         const localNames = DB.tables.calendarCategories.map((c) => c.name);
         if (JSON.stringify([...names].sort()) !== JSON.stringify([...localNames].sort())) {
-          DB.tables.calendarCategories = names.map((n) => ({ name: n, updatedAt: data.updatedAt ?? nowMs() }));
+          // I-3: si este equipo tiene una subida de categorías
+          // PENDIENTE, la bajada no borra las locales aún no subidas:
+          // se fusiona por UNIÓN y la subida posterior publica el
+          // conjunto completo. Sin pendiente, manda la lista de la nube.
+          const merged = dirty.has("calendarCategories:all")
+            ? [...new Set([...names, ...localNames])]
+            : names;
+          DB.tables.calendarCategories = merged.map((n) => ({ name: n, updatedAt: data.updatedAt ?? nowMs() }));
           scheduleSave();
         }
       }
@@ -3260,7 +3657,9 @@
       if (role === "Maestra" && ["cobros", "pagos", "aplicaciones", "prospectos", "importaciones", "personal"].includes(map.col)) continue;
       if (role === "Coordinadora" && ["asistencia", "cobros", "pagos", "aplicaciones", "materiales", "importaciones", "personal"].includes(map.col)) continue;
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
-      let q = cloud.fs.collection(map.col);
+      // R-3: la coordinadora escucha la VISTA REDUCIDA de estudiantes.
+      const subMap = role === "Coordinadora" && map.col === "estudiantes" ? STUDENTS_PUBLIC_MAP : map;
+      let q = cloud.fs.collection(subMap.col);
       if (map.table === "reminderAcks") {
         const me = cloud.lastUser?.username;
         if (!me) continue;
@@ -3273,7 +3672,7 @@
       try {
         cloud.unsubs.push(q.onSnapshot((snap) => {
           let changed = false;
-          for (const d of snap.docs) if (mergeRemoteDoc(map, d.id, d.data())) changed = true;
+          for (const d of snap.docs) if (mergeRemoteDoc(subMap, d.id, d.data())) changed = true;
           if (changed) notifyUiRefresh();
         }, () => { /* permiso o red: la bajada periódica cubre */ }));
       } catch { /* noop */ }
@@ -3400,16 +3799,43 @@
             const docId = tomb.docId ?? null;
             if (docId) {
               const ref = cloud.fs.collection(map.col).doc(docId);
-              try {
+              const writeTomb = async () => {
                 const snap = await ref.get();
                 if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true });
-              } catch (e) {
-                if (isPermissionError(e)) resolved = true;
+              };
+              try { await writeTomb(); }
+              catch (e) {
+                if (isPermissionError(e)) {
+                  // I-2: un borrado RECHAZADO POR MARCA (la nube guarda
+                  // algo más nuevo y las reglas lo protegen) NO se
+                  // descarta como resuelto: la tumba se re-sella con
+                  // marca fresca y se reintenta una vez; si aun así no
+                  // entra, la clave SE QUEDA en la cola y el error queda
+                  // visible — el registro no resucita en silencio.
+                  try {
+                    const snap = await ref.get().catch(() => null);
+                    if (!snap?.exists || snap.data()?._deleted) { /* ya no está: resuelto */ }
+                    else { tomb.updatedAt = nowMs(); await writeTomb(); }
+                  } catch { resolved = false; cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión"); }
+                }
                 else { resolved = false; cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión"); }
+              }
+              // R-3: el espejo público del estudiante cae con él.
+              if (resolved && table === "students") {
+                try {
+                  const pref = cloud.fs.collection("estudiantesPublicos").doc(docId);
+                  const psnap = await pref.get();
+                  if (psnap?.exists) await pref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true });
+                } catch { /* el espejo se reintenta en la próxima sincronización */ }
               }
             }
           }
-          if (resolved) { dirty.delete(key); madeProgress = true; }
+          if (resolved) {
+            dirty.delete(key); madeProgress = true;
+            // I-2: la tumba ya confirmada en la nube se poda de la
+            // foto local (antes crecían sin límite dentro de la base).
+            if (tomb) { const ti = DB.tombstones.indexOf(tomb); if (ti !== -1) DB.tombstones.splice(ti, 1); }
+          }
           continue;
         }
         const [table, idStr] = key.split(":");
@@ -3437,6 +3863,13 @@
           await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() });
           dirty.delete(key);
           madeProgress = true;
+          // R-3: espejo público SIN teléfono del tutor, del que baja la
+          // Coordinadora (solo gestión sube estudiantes).
+          if (map.table === "students" && (cloud.lastRole === "Administradora" || cloud.lastRole === "Directora")) {
+            try {
+              await cloud.fs.collection("estudiantesPublicos").doc(map.docId(row)).set({ ...STUDENTS_PUBLIC_MAP.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+            } catch { /* el espejo se completa en la próxima subida */ }
+          }
         } catch (e) {
           // P22: la subida falló (red): la clave SE QUEDA en la cola, el
           // error queda anotado y la app muestra «sin subir». Antes el
@@ -3448,6 +3881,7 @@
       }
     } finally {
       cloud.pushing = false;
+      pruneTombstones();
       scheduleSave();
       if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); }
       else {
@@ -3496,6 +3930,13 @@
   // ------------------------------------------------------------------ cuentas: modo local
   async function localRegister(args) {
     ensureSeed();
+    // A-1: si esta copia ESPERA nube (la página la anuncia) pero la
+    // configuración no cargó, no hay forma de comprobar si el sistema
+    // ya tiene su fundadora: el registro se bloquea con su mensaje en
+    // vez de caer al «sistema vacío» de un equipo nuevo.
+    if (typeof window !== "undefined" && window.MGE_CLOUD_EXPECTED && !cloudConfigured()) {
+      throw new Error("No se pudo comprobar la nube: la configuración de conexión no cargó en este equipo. Revisa tu conexión, cierra la app y vuelve a abrirla antes de crear una cuenta.");
+    }
     const username = String(args.username).toLowerCase();
     if (DB.tables.users.some((u) => u.username === username)) throw new Error("Ese usuario ya existe. Elige otro.");
     // P21: la fundadora LOCAL solo nace cuando NO hay nube configurada
@@ -3692,14 +4133,25 @@
     // el camino normal de «pendiente de aprobación». Las reglas aceptan
     // la ficha fundadora cuando el marcador reclamado lleva su uid.
     let founder = false;
-    try {
+    {
       const fRef = cloud.fs.collection("ajustes").doc("fundacion");
-      const f = await fRef.get();
+      let f = null;
+      try {
+        f = await fRef.get();
+      } catch {
+        // A-1: la fundación SOLO nace con la nube POSITIVAMENTE
+        // confirmada vacía. Si la comprobación falla (red, permisos,
+        // SDK), el registro se BLOQUEA con su mensaje claro — jamás se
+        // sigue «como si» el sistema estuviera vacío ni se deja una
+        // cuenta huérfana a medio crear.
+        try { await cred.user.delete(); } catch { /* noop */ }
+        throw new Error("No se pudo comprobar la nube para crear tu cuenta. Revisa tu conexión a internet e inténtalo de nuevo.");
+      }
       if (!f.exists) {
         try { await fRef.create({ uid, createdAt: nowMs() }); founder = true; }
         catch { founder = false; /* otro equipo ganó la reclamación */ }
       }
-    } catch { founder = false; }
+    }
     const base = {
       nombre: args.name, username, estado: founder ? "activa" : "pendiente",
       roles: [founder ? "Administradora" : args.role],
@@ -3725,6 +4177,10 @@
       // devuelve UNA sola vez en esta respuesta.
       const recoveryCodes = await generateRecoverySetLocal(localUser.id);
       await pushRecoveryToDoc(username, localUser.id);
+      // R-1/A-2: los canjes del juego (direccionados por la huella de
+      // cada código) son lo que permite canjearlos en una instalación
+      // limpia, sin leer «credenciales» y sin espejo local previo.
+      await pushRecoveryCanjes(username, localUser, recoveryCodes);
       void afterLoginSync(localUser, "Administradora");
       return { pending: false, session: makeSession(localUser, "Administradora"), recoveryCodes };
     }
@@ -3771,7 +4227,7 @@
           }
         };
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
-          && !localStorage.getItem("mge_uid_migrated_v1")) {
+          && !getFlag("mge_uid_migrated_v1")) {
           // ANTES de asignar identidades nuevas: bajada COMPLETA (sin
           // marca de agua) de las colecciones con uid, quedándose con
           // la foto. Si otro equipo ya migró estos registros, sus
@@ -3797,7 +4253,21 @@
                 : map.table === "paymentApplications" ? `a${row.id}`
                 : String(row.id);
               if (!row.uid) {
-                row.uid = crypto.randomUUID();
+                // S-1: antes de acuñar, se busca en la FOTO de la nube
+                // un documento con la misma CLAVE NATURAL (otro equipo
+                // ya le dio identidad a este mismo registro) y se
+                // ADOPTA su uid. Si nadie lo tiene, estudiantes y
+                // maestras reciben el uid DETERMINISTA de su contenido:
+                // cualquier otro equipo que migre el mismo registro
+                // acuña EL MISMO uid y la nube converge a un documento.
+                // (Acuñar al azar por equipo era la raíz de los 236.)
+                let adoptedUid = null;
+                if (map.naturalKey && snap) {
+                  for (const docData of snap.values()) {
+                    if (docData && !docData._deleted && docData.uid && map.naturalKey(docData) === map.naturalKey(row)) { adoptedUid = docData.uid; break; }
+                  }
+                }
+                row.uid = adoptedUid ?? naturalUidFor(map.table, row) ?? crypto.randomUUID();
                 // El cambio de identidad ES un cambio: lleva marca NUEVA.
                 // Con la marca vieja, el documento migrado quedaba por
                 // debajo de la marca de agua de los demás equipos y su
@@ -3832,7 +4302,7 @@
           if (migrated > 0) scheduleSave();
           // La bandera certifica la DERIVACIÓN (qué falta ya está en la
           // cola persistida), no el drenaje: se guarda ahora.
-          if (snapsOk) localStorage.setItem("mge_uid_migrated_v1", "1");
+          if (snapsOk) setFlag("mge_uid_migrated_v1");
         }
         // Paso de las tablas HIJAS (una vez por equipo): sus documentos
         // se nombraban con el número LOCAL del estudiante; ahora se
@@ -3845,7 +4315,7 @@
         // se re-encolan tras una recarga (el fallo de v12: este paso
         // miraba solo la tabla local y lo re-derivaba TODO).
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
-          && !localStorage.getItem("mge_child_migrated_v1")) {
+          && !getFlag("mge_child_migrated_v1")) {
           const legacyChildDocId = (table, row) => table === "attendance" ? `${row.studentId}__${row.date}`
             : table === "monthStatus" ? `${row.studentId}__${row.year}__${row.month}`
             : table === "grades" ? `${row.studentId}__${row.subject}__${row.period}`
@@ -3886,7 +4356,7 @@
             }
           }
           if (childMoved > 0) scheduleSave();
-          if (childSnapsOk) localStorage.setItem("mge_child_migrated_v1", "1");
+          if (childSnapsOk) setFlag("mge_child_migrated_v1");
         }
         // DEDUPLICACIÓN DE BLOQUES DE HORARIO (una vez por equipo): el
         // bucle viejo dejó bloques IDÉNTICOS repetidos bajo dos
@@ -3896,7 +4366,7 @@
         // demás se borran con su tumba, como cualquier borrado: la
         // nube y los demás equipos convergen al mismo conjunto.
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
-          && !localStorage.getItem("mge_sched_dedup_v1")) {
+          && !getFlag("mge_sched_dedup_v1")) {
           const blockKey = (e) => [e.grade, e.section, e.tanda, e.weekday, e.startMin, e.endMin, e.subject, e.teacherName ?? "", e.room ?? "", e.unavailable === 1 ? 1 : 0].join("|");
           const keeper = new Map();
           for (const e of DB.tables.scheduleEntries) {
@@ -3910,7 +4380,23 @@
             if (keeper.get(blockKey(e)) !== e) { deleteRow("scheduleEntries", e.id); deduped += 1; }
           }
           if (deduped > 0) scheduleSave();
-          localStorage.setItem("mge_sched_dedup_v1", "1");
+          setFlag("mge_sched_dedup_v1");
+        }
+        // PASADA DE DEDUPLICACIÓN POR CONTENIDO (S-1, una vez por
+        // equipo): colapsa las copias del mismo estudiante/maestra que
+        // la era de las identidades paralelas dejó conviviendo (en los
+        // datos actuales: 236 → 127 estudiantes, 23 → 12 maestras),
+        // conservando el registro más completo/reciente, re-apuntando
+        // sus datos hijos y dejando tumbas de las copias perdedoras
+        // para que no resuciten. La bandera vive en la base: la pasada
+        // no se repite en vano, y la fusión por clave natural (arriba)
+        // mantiene el resultado en cada bajada posterior.
+        if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
+          && !getFlag("mge_content_dedup_v1")) {
+          const cs = dedupByNaturalKey("students", true);
+          const ct = dedupByNaturalKey("teachers", true);
+          if (cs + ct > 0) scheduleSave();
+          setFlag("mge_content_dedup_v1");
         }
         void pushDirty();
       } catch { /* la migración se reintenta en la próxima entrada */ }
@@ -3927,6 +4413,17 @@
           if (!fSnap.exists) await fRef.set({ uid: localUser.uid, createdAt: nowMs() });
         }
       } catch { /* sin red o sin permiso: se reintenta en la próxima entrada */ }
+      // A-2: AUTO-SANACIÓN del juego de códigos en la nube en cada
+      // ingreso correcto de la administradora: si este equipo guarda las
+      // huellas del juego vigente, el arreglo «recovery» de su documento
+      // «credenciales» se repone tal cual — un empuje fallido al generar
+      // los códigos queda reparado solo, sin que ella haga nada.
+      try {
+        if (parseArr(localUser.roles).includes("Administradora")
+          && DB.tables.recoveryCodes.some((c) => c.userId === localUser.id)) {
+          await pushRecoveryToDoc(localUser.username, localUser.id, true);
+        }
+      } catch { /* sin red: se reintenta en la próxima entrada */ }
     } catch { /* la sincronización se reintenta sola */ }
   }
   // P22 — LA causa del «no es tiempo real» en la app instalada: la nube
@@ -4030,23 +4527,47 @@
       void afterLoginSync(localUser, role);
       return session;
     }
-    // Respaldo: contraseña provisional o clave de la app (documento
-    // «credenciales»). La sesión entra SOLO en este equipo (sin la sesión de
-    // Firebase Auth de la persona, la nube no se toca hasta restablecerla).
+    // Respaldo: contraseña provisional o clave de la app (R-1: vía
+    // CANJES, sin leer «credenciales» — su lectura quedó cerrada). Cada
+    // secreto vive en un documento direccionado por su propia huella:
+    // la provisional se quema al usarse; la clave de la app se reutiliza
+    // hasta que la persona la cambia. La sesión entra SOLO en este
+    // equipo (sin la sesión de Firebase Auth de la persona, la nube no
+    // se toca hasta restablecerla). El espejo local se crea desde el
+    // canje si este equipo aún no lo tiene.
     try {
       if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
-      const snap = await cloud.fs.collection("credenciales").doc(username).get();
-      if (snap.exists) {
-        const c = snap.data();
-        const provOk = c.provHash && c.provSalt ? (await hashPassword(args.password, c.provSalt)) === c.provHash : false;
-        const appOk = c.hash && c.salt ? (await hashPassword(args.password, c.salt)) === c.hash : false;
-        if (provOk || appOk) {
+      if (cloud.auth.currentUser) {
+        const tryCanje = async (kind, burn) => {
+          const ref = cloud.fs.collection("canjes").doc(await canjeIdFor(kind, username, args.password));
+          const snap = await ref.get();
+          if (!snap.exists) return null;
+          const c = snap.data();
+          if (c.username !== username || c.kind !== kind) return null;
+          if (burn && c.usedAt) return null;
+          if (burn) {
+            try { await ref.update({ usedAt: nowMs() }); } catch { return null; }
+          }
+          return { data: c, id: ref.id };
+        };
+        let canje = await tryCanje("prov", true);
+        let canjeKind = canje ? "prov" : null;
+        if (!canje) { canje = await tryCanje("app", false); canjeKind = canje ? "app" : null; }
+        if (canje) {
           let localUser = DB.tables.users.find((u) => u.username === username) ?? null;
-          if (!localUser && c.uid) {
-            const prof = await fetchProfile(c.uid).catch(() => null);
-            // Sin sesión de la persona no siempre se puede leer su ficha;
-            // si no se puede, se arma la mínima desde credenciales.
-            localUser = prof ? profileToLocalUser(c.uid, prof.data) : null;
+          if (!localUser && canje.data.uid) {
+            const prof = await fetchProfile(canje.data.uid).catch(() => null);
+            localUser = prof ? profileToLocalUser(canje.data.uid, prof.data) : null;
+          }
+          if (!localUser && canje.data.uid) {
+            localUser = insertRow("users", {
+              username, name: canje.data.name ?? username,
+              roles: JSON.stringify(canje.data.roles ?? []), status: "activa",
+              teacherPick: null, mustChangePassword: canjeKind === "prov" ? 1 : 0,
+              createdAt: nowMs(), uid: canje.data.uid, passwordHash: "", salt: "",
+            });
+            dirty.delete(`users:${localUser.id}`);
+            scheduleSave();
           }
           if (localUser && localUser.status === "activa") {
             clearFailedLogin(username);
@@ -4059,9 +4580,9 @@
             }
             if (args.role && !roles.includes(args.role)) throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
             const role = args.role ?? roles[0];
-            const session = makeSession({ ...localUser, mustChangePassword: provOk ? 1 : localUser.mustChangePassword }, role);
+            const session = makeSession({ ...localUser, mustChangePassword: canjeKind === "prov" ? 1 : localUser.mustChangePassword }, role);
             const sessRow = DB.tables.sessions.find((s) => s.token === session.token);
-            if (sessRow) sessRow.cloudless = 1;
+            if (sessRow) { sessRow.cloudless = 1; sessRow.canjeId = canje.id; sessRow.canjeKind = canjeKind; }
             return session;
           }
         }
@@ -4163,6 +4684,12 @@
         const foundation = await cloudFoundationState();
         return { hasAccounts: foundation !== false, fullRoles: [] };
       }
+      if (typeof window !== "undefined" && window.MGE_CLOUD_EXPECTED && !cloudConfigured()) {
+        // La página anuncia nube pero su configuración NO cargó en este
+        // equipo (archivo perdido, caché cruzada, red): no se puede
+        // comprobar nada — jamás «sistema vacío» desde aquí (A-1).
+        return { hasAccounts: true, fullRoles: [] };
+      }
       if (cloudConfigured()) {
         // Hay nube configurada pero no cargó (sin internet al abrir la
         // app): no se puede comprobar si el sistema está vacío, así que
@@ -4187,8 +4714,20 @@
         throw new Error("Solo la administradora puede generar sus códigos de recuperación.");
       }
       const codes = await generateRecoverySetLocal(info.user.id);
-      if (cloud.mode === "cloud") await pushRecoveryToDoc(info.user.username, info.user.id);
-      return { codes };
+      // A-2: el juego se empuja a la nube de DOS formas — el arreglo de
+      // huellas en «credenciales» (lo lee solo la administradora) y los
+      // CANJES direccionados por huella (lo que hace canjeable el juego
+      // en una instalación limpia). Si el empuje falla, la pantalla lo
+      // dice sin rodeos: esos códigos solo valen en este equipo.
+      let cloudWarning = null;
+      if (cloud.mode === "cloud") {
+        const okDoc = await pushRecoveryToDoc(info.user.username, info.user.id);
+        const okCanjes = await pushRecoveryCanjes(info.user.username, info.user, codes);
+        if (!okDoc || !okCanjes) {
+          cloudWarning = "Estos códigos solo valen en este equipo: no se pudieron guardar en la nube. Guárdalos en papel y, si un día los necesitas en otro equipo, genera un juego nuevo con conexión.";
+        }
+      }
+      return { codes, cloudWarning };
     },
     // P2: canje de UN código — entra directo a crear la contraseña nueva
     // obligatoria. Los intentos fallidos cuentan para el mismo freno B4
@@ -4198,53 +4737,84 @@
       ensureSeed();
       const username = String(args.username ?? "").trim().toLowerCase();
       assertNotLocked(username);
-      const user = DB.tables.users.find((u) => u.username === username);
-      const isAdmin = !!user && user.status === "activa" && parseArr(user.roles).includes("Administradora");
-      if (!isAdmin) {
-        recordFailedLogin(String(args.username ?? "").trim(), !!user);
-        throw new Error("La recuperación con código es solo para la cuenta Administradora.");
-      }
       const normalized = normalizeRecoveryCode(args.code);
-      // 1) El juego guardado en ESTE equipo.
+      let user = DB.tables.users.find((u) => u.username === username) ?? null;
+      const isLocalAdmin = !!user && user.status === "activa" && parseArr(user.roles).includes("Administradora");
+      // 1) El juego guardado en ESTE equipo (si el espejo local es la
+      // cuenta Administradora).
       let localMatch = null;
-      for (const c of DB.tables.recoveryCodes.filter((x) => x.userId === user.id && x.usedAt == null)) {
-        if ((await hashPassword(normalized, c.salt)) === c.hash) { localMatch = c; break; }
+      if (isLocalAdmin && user) {
+        for (const c of DB.tables.recoveryCodes.filter((x) => x.userId === user.id && x.usedAt == null)) {
+          if ((await hashPassword(normalized, c.salt)) === c.hash) { localMatch = c; break; }
+        }
       }
-      // 2) El juego de la nube (documento «credenciales»): vale en
-      // cualquier equipo donde la administradora entre.
-      let cloudRows = null;
-      let cloudIdx = -1;
-      if (cloud.mode === "cloud" && cloud.fs) {
+      // 2) El CANJE de la nube (R-1/A-2): el documento direccionado por
+      // la huella del propio código. Resuelve la identidad de la
+      // administradora desde la nube (su uid debe ser el de la marca de
+      // fundación) SIN exigir el espejo local previo — vale en una
+      // instalación limpia — y el espejo se crea aquí tras el canje
+      // válido. Si la nube no es alcanzable, el error lo dice claro.
+      let canjeBurned = false;
+      let cloudUnreachable = false;
+      if (!localMatch && cloud.mode === "cloud" && cloud.fs) {
         try {
           if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
-          const snap = await cloud.fs.collection("credenciales").doc(username).get();
-          if (snap.exists && Array.isArray(snap.data().recovery)) {
-            cloudRows = snap.data().recovery;
-            if (!localMatch) {
-              for (let i = 0; i < cloudRows.length; i++) {
-                const c = cloudRows[i];
-                if (c.usedAt) continue;
-                if ((await hashPassword(normalized, c.salt)) === c.hash) { cloudIdx = i; break; }
+          if (!cloud.auth.currentUser) cloudUnreachable = true;
+          else {
+            const ref = cloud.fs.collection("canjes").doc(await canjeIdFor("rec", username, normalized));
+            const snap = await ref.get();
+            if (snap.exists) {
+              const c = snap.data();
+              if (c.username === username && c.kind === "rec" && !c.usedAt && c.uid) {
+                const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+                if (f.exists && f.data().uid === c.uid) {
+                  await ref.update({ usedAt: nowMs() });
+                  canjeBurned = true;
+                  if (!user) {
+                    user = insertRow("users", {
+                      username, name: c.name ?? "Administradora",
+                      roles: JSON.stringify(["Administradora"]), status: "activa",
+                      teacherPick: null, mustChangePassword: 1, createdAt: nowMs(),
+                      uid: c.uid, passwordHash: "", salt: "",
+                    });
+                    dirty.delete(`users:${user.id}`);
+                    scheduleSave();
+                  }
+                }
               }
             }
           }
-        } catch { /* sin red: vale el juego local */ }
+        } catch { cloudUnreachable = true; }
       }
-      if (!localMatch && cloudIdx === -1) {
-        recordFailedLogin(String(args.username ?? "").trim(), true);
+      if (!localMatch && !canjeBurned) {
+        if (cloudUnreachable && cloudConfigured()) {
+          recordFailedLogin(String(args.username ?? "").trim(), !!user);
+          throw new Error("No se pudo comprobar el código en la nube desde este equipo: revisa tu conexión a internet e inténtalo de nuevo.");
+        }
+        if (user && !isLocalAdmin) {
+          recordFailedLogin(String(args.username ?? "").trim(), true);
+          throw new Error("La recuperación con código es solo para la cuenta Administradora.");
+        }
+        recordFailedLogin(String(args.username ?? "").trim(), !!user);
         throw new Error("Ese código no es válido (o ya fue usado). Revisa el papel de tus códigos e inténtalo de nuevo.");
       }
-      // Éxito: el código queda ANULADO en los dos mundos.
-      if (localMatch) updateRow("recoveryCodes", localMatch.id, { usedAt: nowMs() });
-      if (cloudRows) {
-        const hit = cloudRows.findIndex((c) => !c.usedAt && c.hash === (localMatch?.hash ?? cloudRows[cloudIdx]?.hash));
-        if (hit >= 0) cloudRows[hit].usedAt = nowMs();
-        if (cloudIdx >= 0) cloudRows[cloudIdx].usedAt = nowMs();
-        try {
-          await cloud.fs.collection("credenciales").doc(username).set(
-            { recovery: cloudRows, updatedAt: nowMs() }, { merge: true },
-          );
-        } catch { /* el canje local ya quedó hecho */ }
+      if (!user) {
+        recordFailedLogin(String(args.username ?? "").trim(), false);
+        throw new Error("Ese código no es válido (o ya fue usado). Revisa el papel de tus códigos e inténtalo de nuevo.");
+      }
+      // Éxito: el código queda ANULADO donde viva (huella local y/o
+      // canje quemado; el arreglo de «credenciales» se sincroniza si la
+      // sesión lo permite).
+      if (localMatch) {
+        updateRow("recoveryCodes", localMatch.id, { usedAt: nowMs() });
+        if (cloud.mode === "cloud" && cloud.fs) {
+          try {
+            const rows = recoverySetForDoc(user.id);
+            await cloud.fs.collection("credenciales").doc(username).set(
+              { recovery: rows, updatedAt: nowMs() }, { merge: true },
+            );
+          } catch { /* el canje local ya quedó hecho */ }
+        }
       }
       clearFailedLogin(user.username);
       // La contraseña anterior deja de servir y el cambio es obligatorio:
@@ -4367,6 +4937,20 @@
             }, { merge: true });
           } catch { /* sin provisional vigente o sin red: la clave de este equipo ya quedó puesta */ }
           updateRow("users", info.user.id, { passwordHash: hash, salt, mustChangePassword: 0 });
+          // R-1: la clave nueva queda como CANJE «app» (direccionado por
+          // la huella de la propia clave): permite entrar con ella
+          // desde otro equipo sin leer «credenciales». El canje «app»
+          // con el que se entró (si fue así) se borra: la clave anterior
+          // deja de servir en todas partes.
+          try {
+            await createCanje("app", info.user.username, info.user, args.newPassword);
+            if (info.sess.canjeId && info.sess.canjeKind === "app") {
+              const newId = await canjeIdFor("app", info.user.username, args.newPassword);
+              if (info.sess.canjeId !== newId) {
+                try { await cloud.fs.collection("canjes").doc(info.sess.canjeId).delete(); } catch { /* noop */ }
+              }
+            }
+          } catch { /* la clave de este equipo ya quedó puesta */ }
           return ok;
         }
         const cu = cloud.auth.currentUser;
@@ -4399,10 +4983,25 @@
           const cloudOk = c?.hash && c?.salt ? (await hashPassword(args.currentPassword, c.salt)) === c.hash : false;
           const localOk = info.user.passwordHash && info.user.salt
             ? (await hashPassword(args.currentPassword, info.user.salt)) === info.user.passwordHash : false;
-          if (!cloudOk && !localOk) throw new Error("Tu contraseña actual no es correcta.");
+          // R-1: el CANJE «app» de la clave actual también la acredita
+          // (la lectura de «credenciales» quedó cerrada: en sesiones sin
+          // la cuenta de Firebase esa vía ya no responde).
+          let canjeOk = false;
+          const oldCanjeId = await canjeIdFor("app", info.user.username, args.currentPassword);
+          try {
+            const cs = await cloud.fs.collection("canjes").doc(oldCanjeId).get();
+            canjeOk = cs.exists && cs.data().username === info.user.username;
+          } catch { /* sin red: mandan las vías locales */ }
+          if (!cloudOk && !localOk && !canjeOk) throw new Error("Tu contraseña actual no es correcta.");
           const salt = newSalt();
           const hash = await hashPassword(args.newPassword, salt);
           updateRow("users", info.user.id, { passwordHash: hash, salt });
+          // Rotación del canje «app»: muere el de la clave anterior y
+          // nace el de la nueva.
+          try {
+            if (canjeOk) { try { await cloud.fs.collection("canjes").doc(oldCanjeId).delete(); } catch { /* noop */ } }
+            await createCanje("app", info.user.username, info.user, args.newPassword);
+          } catch { /* la clave de este equipo ya quedó puesta */ }
           return ok;
         }
         const cu = cloud.auth.currentUser;
@@ -4602,6 +5201,15 @@
       requireCloudForAccount(target, "la contraseña provisional");
       if (cloud.mode === "cloud") {
         if (!target?.uid) throw new Error("Esa cuenta ya no existe.");
+        // R-1: la provisional viaja como CANJE (documento direccionado
+        // por la huella de la propia provisional): es lo que la persona
+        // canjea al entrar, sin que nadie lea «credenciales». Si el
+        // canje no se puede crear, la provisional NO se da por puesta.
+        try {
+          await createCanje("prov", target.username, target, args.newPassword);
+        } catch {
+          throw new Error("No se pudo guardar la contraseña provisional en la nube (revisa tu conexión). Inténtalo de nuevo con internet.");
+        }
         const salt = newSalt();
         const provHash = await hashPassword(args.newPassword, salt);
         await cloud.fs.collection("credenciales").doc(target.username).set({
@@ -4671,11 +5279,23 @@
       }
       DB.tombstones = [];
       dirty.clear();
+      // S-3: bajada COMPLETA de verdad — las marcas de agua se limpian
+      // ANTES de bajar (con marcas altas, el «restablecimiento» bajaba
+      // solo el delta reciente y dejaba las tablas casi vacías) y el
+      // equipo solo se marca sincronizado DESPUÉS de completar la
+      // bajada entera, nunca antes.
+      for (const k of Object.keys(pullWm)) delete pullWm[k];
+      savePullWm();
+      const syncedRow = DB.tables.settings.find((r) => r.key === "cloud_synced_once");
+      if (syncedRow) syncedRow.value = "0";
+      scheduleSave();
+      const teacherRec = teacherRecordForUser(info.user.id);
+      await pullAll(info.role, teacherRec, true);
+      // La bajada terminó: recién ahora el equipo se marca sincronizado
+      // (y ese ajuste no se empuja: es estado de ESTE equipo).
       setSetting("cloud_synced_once", "1");
       dirty.delete("settings:general"); // el restablecer no empuja nada
       scheduleSave();
-      const teacherRec = teacherRecordForUser(info.user.id);
-      await pullAll(info.role, teacherRec);
       subscribeCloud(info.role, teacherRec);
       notifyUiRefresh();
       return { students: DB.tables.students.length, teachers: DB.tables.teachers.length };
