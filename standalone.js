@@ -185,13 +185,25 @@
     // colecciones se nombran por claves compuestas, no por el id local).
     let docId = null;
     try { const m = mapFor(table); if (m && row) docId = m.docId(row); } catch { docId = null; }
-    DB.tombstones.push({ table, id, docId, updatedAt: nowMs() });
-    dirty.add(`del:${table}:${id}`);
+    DB.tombstones.push({ table, id, docId, uid: row?.uid ?? null, updatedAt: nowMs() });
+    // La cola se identifica por la IDENTIDAD del registro (su uid en las
+    // tablas C-2), no por el número local: un mismo registro jamás ocupa
+    // dos entradas aunque su número local se remapee en una fusión.
+    dirty.add(`del:${table}:${row?.uid && UID_TABLES.has(table) ? `u${row.uid}` : id}`);
     scheduleSave();
     schedulePush();
   }
+  // Clave de la cola de subida para una fila: en las tablas con identidad
+  // universal (C-2) manda el uid; en el resto, la clave de siempre.
+  function dirtyKeyFor(table, id) {
+    if (UID_TABLES.has(table)) {
+      const row = findRow(table, id);
+      if (row?.uid) return `${table}:u${row.uid}`;
+    }
+    return `${table}:${id}`;
+  }
   function markDirty(table, id) {
-    if (!SEEDING) { dirty.add(`${table}:${id}`); schedulePush(); }
+    if (!SEEDING) { dirty.add(dirtyKeyFor(table, id)); schedulePush(); }
     scheduleSave();
   }
   function findRow(table, id) { return DB.tables[table].find((r) => r.id === id) ?? null; }
@@ -2356,11 +2368,16 @@
             const snap = await q.get();
             const cloudDocs = new Map(snap.docs.map((d) => [d.id, d.data()]));
             for (const row of DB.tables[map.table]) {
-              const key = map.table === "studentMaterials" ? `studentMaterials:${row.studentId}` : `${map.table}:${row.id}`;
+              const key = map.table === "studentMaterials" ? `studentMaterials:${row.studentId}` : dirtyKeyFor(map.table, row.id);
               const doc = cloudDocs.get(map.docId(row));
-              if (!doc) { dirty.add(key); continue; }
+              // Lo que la restauración decide subir lleva marca NUEVA:
+              // la restauración es la palabra de la administradora y,
+              // además, con la marca vieja del respaldo el documento
+              // subido quedaba invisible para la bajada incremental de
+              // los demás equipos (su marca de agua ya iba por encima).
+              if (!doc) { row.updatedAt = nowMs(); dirty.add(key); continue; }
               if (hadStamps) {
-                if ((row.updatedAt ?? 0) > (doc.updatedAt ?? 0)) dirty.add(key);
+                if ((row.updatedAt ?? 0) > (doc.updatedAt ?? 0)) { row.updatedAt = nowMs(); dirty.add(key); }
               } else {
                 // Respaldo v1 (sin marcas): se compara el CONTENIDO. Si
                 // es el mismo, la fila adopta la marca de la nube y no
@@ -2370,6 +2387,7 @@
                 if (JSON.stringify(map.fields(row)) === JSON.stringify(docFields)) {
                   row.updatedAt = doc.updatedAt ?? row.updatedAt;
                 } else {
+                  row.updatedAt = nowMs();
                   dirty.add(key);
                 }
               }
@@ -2574,21 +2592,31 @@
     const s = findRow("students", studentId);
     return s ? grupoKeyOf(s) : "";
   }
+  // Identidad universal del estudiante dueño de una fila hija: las
+  // colecciones hijas (asistencia, cobros por mes, notas, materiales) se
+  // nombran y se enlazan por el UID del estudiante, no por su número
+  // local — el número es distinto en cada equipo y usarlo como identidad
+  // cruzaba registros entre equipos (la misma asistencia existía dos
+  // veces en la nube, una por equipo, y nunca convergía).
+  function studentUidOf(studentId) {
+    const s = findRow("students", studentId);
+    return s?.uid ?? null;
+  }
   const CLOUD_MAP = [
     { table: "teachers", col: "maestras", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "students", col: "estudiantes", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
-    { table: "attendance", col: "asistencia", docId: (r) => `${r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
-    { table: "monthStatus", col: "cobros", docId: (r) => `${r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r) }) },
+    { table: "attendance", col: "asistencia", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "monthStatus", col: "cobros", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId) }) },
     { table: "payments", col: "pagos", docId: (r) => `p${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
     { table: "moraPayments", col: "pagos", docId: (r) => `m${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
     // P17: aplicaciones de mensualidad por mes, en su propia colección.
     { table: "paymentApplications", col: "aplicaciones", docId: (r) => `a${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "achievements", col: "logros", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "achievements", col: "logros", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "scheduleEntries", col: "horarios", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
-    { table: "grades", col: "calificaciones", docId: (r) => `${r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "grades", col: "calificaciones", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "calendarEvents", col: "calendario", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "crmProspects", col: "prospectos", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "studentMaterials", col: "materiales", docId: (r) => String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "studentMaterials", col: "materiales", docId: (r) => studentUidOf(r.studentId) ?? String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     // P6: el historial lleva su grupoKey (del grupo destino, o del de
     // origen si no hay destino) para que las reglas de la nube lo acoten
     // a la maestra TITULAR de ese grupo.
@@ -2619,9 +2647,17 @@
     if (map.table === "payments" && !String(docId).startsWith("p")) return false;
     if (map.table === "moraPayments" && !String(docId).startsWith("m")) return false;
     const rows = DB.tables[map.table];
-    const { grupoKey, tipo, _deleted, ...fields } = data;
+    const { grupoKey, tipo, _deleted, studentUid, ...fields } = data;
     void grupoKey; void tipo;
     const remoteUpdated = typeof data.updatedAt === "number" ? data.updatedAt : 0;
+    // Las filas hijas viajan con el UID de su estudiante: se traduce al
+    // número local de ESTE equipo antes de emparejar por clave natural.
+    // Sin traducir, la misma asistencia/nota/material se creaba dos
+    // veces (una por cada numeración) y los conjuntos nunca convergían.
+    if (studentUid != null) {
+      const stu = DB.tables.students.find((s) => s.uid === studentUid);
+      if (stu) fields.studentId = stu.id;
+    }
     let local = null;
     if (map.findBy) local = map.findBy(rows, fields) ?? null;
     // C-2: la identidad en la nube es el uid. Se busca primero por uid y
@@ -2632,13 +2668,59 @@
     if (!local && fields.uid) local = rows.find((r) => r.uid === fields.uid) ?? null;
     if (!local) local = rows.find((r) => map.docId(r) === docId) ?? null;
     if (!local) local = rows.find((r) => !r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    // ALIAS LEGADO (arreglo del bucle 29-11-2026): un documento SIN uid
+    // es la identidad VIEJA (numérica) de un registro. Si la fila local
+    // con ese número ya tiene uid, son el MISMO registro visto por su
+    // puerta vieja — las instantáneas de la nube llegan tarde y lo
+    // encontraban «sin pareja», creando un DUPLICADO sin uid que luego
+    // se migraba con OTRO uid: dos identidades eternas para un mismo
+    // registro, conjuntos distintos por equipo y subidas en círculo.
+    // El documento legado se trata como alias de la fila con uid: si
+    // trae algo más nuevo se aplica SOBRE ella (conservando su uid) y
+    // el alias queda condenado a tumba; si no, se ignora. Un documento
+    // CON uid jamás entra por esta puerta: ese sí sería otro registro.
+    let aliasLocal = null;
+    if (!local && !fields.uid && !map.findBy) {
+      aliasLocal = rows.find((r) => r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    }
     // Adopción: la fila local sin uid que casó con un documento con uid
     // pasa a llevar ESA identidad en adelante.
     if (local && !local.uid && fields.uid) { local.uid = fields.uid; scheduleSave(); }
     if (_deleted) {
-      if (local && (local.updatedAt ?? 0) <= remoteUpdated) {
-        const i = rows.indexOf(local);
+      // Una tumba solo mata al registro cuya identidad nombra: si la
+      // fila vive bajo OTRO docId (su uid) y la tumba no lleva ese uid,
+      // es la tumba del ALIAS legado — el registro sigue vivo en su
+      // documento nuevo y NO se borra (así perdió el teléfono a casi
+      // todos sus estudiantes: las tumbas de la migración C-2 le
+      // borraban las filas cuyas copias con uid su bajada incremental
+      // no alcanzaba a ver). Tampoco se borra una fila con cambios
+      // locales aún sin subir: su subida la defiende (gana el más
+      // reciente) y la tumba se reevalúa en la próxima bajada.
+      const target = local ?? aliasLocal;
+      if (!target) return false;
+      if (target.uid && fields.uid !== target.uid && map.docId(target) !== docId) return false;
+      if (dirty.has(dirtyKeyFor(map.table, target.id))) return false;
+      if (target.studentId != null && dirty.has(`${map.table}:${target.studentId}`)) return false;
+      if ((target.updatedAt ?? 0) <= remoteUpdated) {
+        const i = rows.indexOf(target);
         if (i !== -1) rows.splice(i, 1);
+        scheduleSave();
+        return true;
+      }
+      return false;
+    }
+    if (aliasLocal) {
+      if (remoteUpdated > (aliasLocal.updatedAt ?? 0)) {
+        const keepId = aliasLocal.id;
+        const keepUid = aliasLocal.uid;
+        Object.assign(aliasLocal, fields, { updatedAt: remoteUpdated });
+        aliasLocal.id = keepId;
+        aliasLocal.uid = keepUid;
+        // El contenido nuevo se republica bajo el docId-uid y el alias
+        // numérico queda condenado: la nube conserva UNA identidad.
+        DB.tombstones.push({ table: map.table, id: keepId, docId, uid: null, updatedAt: nowMs() });
+        dirty.add(`del:${map.table}:${keepId}`);
+        markDirty(map.table, keepId);
         scheduleSave();
         return true;
       }
@@ -2654,6 +2736,10 @@
       }
       return false;
     }
+    // Guardia anti-resurrección: si ESTE equipo borró el registro hace
+    // poco (hay tumba local con su docId y marca igual o más nueva), la
+    // copia vieja que aún circula por la nube no lo revive.
+    if (DB.tombstones.some((t) => t.table === map.table && t.docId === docId && (t.updatedAt ?? 0) >= remoteUpdated)) return false;
     const row = { ...fields, updatedAt: remoteUpdated };
     if (map.findBy || map.table === "studentMaterials" || map.table === "teacherEnrollments" || map.table === "attendance" || map.table === "monthStatus") {
       row.id = nextId(map.table);
@@ -2681,7 +2767,7 @@
   let pullWm = {};
   try { pullWm = JSON.parse(localStorage.getItem("mge_pullwm_v1") ?? "{}") ?? {}; } catch { pullWm = {}; }
   function savePullWm() { try { localStorage.setItem("mge_pullwm_v1", JSON.stringify(pullWm)); } catch { /* sin almacenamiento: se baja completo */ } }
-  async function pullCollection(map, myGroups) {
+  async function pullCollection(map, myGroups, forceFull = false) {
     if (cloud.mode !== "cloud" || !cloud.fs) return null;
     let q = cloud.fs.collection(map.col);
     if (map.table === "reminderAcks") {
@@ -2701,8 +2787,12 @@
     // compuesto al mezclar «in» con «>») y no es la colección personal
     // de entendidos. Los documentos marcados borrados también llevan
     // updatedAt: los borrados llegan igual por esta vía.
-    const wm = (!myGroups && map.table !== "reminderAcks" && getSettingsMap()["cloud_synced_once"] === "1")
-      ? (pullWm[map.col] ?? 0) : 0;
+    // La marca es POR TABLA, no por colección: «pagos» guarda dos tablas
+    // (pagos y moras) que bajan en paralelo, y con marca compartida la
+    // bajada de una avanzaba la marca sobre documentos de la otra que
+    // aún no había procesado — quedaban invisibles para siempre.
+    const wm = (!forceFull && !myGroups && map.table !== "reminderAcks" && getSettingsMap()["cloud_synced_once"] === "1")
+      ? (pullWm[map.table] ?? 0) : 0;
     if (wm > 0) q = q.where("updatedAt", ">", wm - 60000);
     const snap = await q.get();
     let changed = false;
@@ -2714,18 +2804,19 @@
       if (typeof data?.updatedAt === "number" && data.updatedAt > maxSeen) maxSeen = data.updatedAt;
       if (mergeRemoteDoc(map, d.id, data)) changed = true;
     }
-    if (maxSeen > (pullWm[map.col] ?? 0)) { pullWm[map.col] = maxSeen; savePullWm(); }
+    if (maxSeen > (pullWm[map.table] ?? 0)) { pullWm[map.table] = maxSeen; savePullWm(); }
     if (changed) notifyUiRefresh();
-    return seen;
+    return { seen, full: wm === 0 };
   }
   async function pullAll(role, teacherRec) {
     if (cloud.mode !== "cloud") return;
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
     let studentCloudIds = null; // ids de «estudiantes» vistos en la nube
+    let studentPullFull = false; // ¿la bajada de estudiantes fue COMPLETA?
     const pushJob = (map, groups) => {
       if (map.table === "students") {
-        jobs.push(pullCollection(map, groups).then((seen) => { if (seen) studentCloudIds = seen; }).catch(() => {}));
+        jobs.push(pullCollection(map, groups).then((res) => { if (res?.seen) studentCloudIds = res.seen; if (res?.full) studentPullFull = true; }).catch(() => {}));
       } else {
         jobs.push(pullCollection(map, groups).catch(() => {}));
       }
@@ -2809,7 +2900,10 @@
     // modo ejemplo y la nube ya tiene estudiantes, los de ejemplo que la
     // nube no conoce se retiran (con sus datos hijos) antes de cualquier
     // subida — el ejemplo nunca se mezcla con los datos reales.
-    if (role !== "Maestra" && studentCloudIds && studentCloudIds.size > 0 && (getSettingsMap()["example_mode"] ?? "1") === "1") {
+    // SOLO con bajada COMPLETA: con la incremental, «no visto en esta
+    // bajada» no significa «no existe en la nube» — podar con una foto
+    // parcial borraba registros buenos de este equipo.
+    if (role !== "Maestra" && studentPullFull && studentCloudIds && studentCloudIds.size > 0 && (getSettingsMap()["example_mode"] ?? "1") === "1") {
       const doomed = DB.tables.students.filter((s) => s.isExample === 1 && !studentCloudIds.has(String(s.id)));
       if (doomed.length > 0) {
         const ids = new Set(doomed.map((s) => s.id));
@@ -2997,7 +3091,9 @@
         if (key.startsWith("del:")) {
           const [, table, idStr] = key.split(":");
           const map = mapFor(table);
-          const tomb = DB.tombstones.find((t) => t.table === table && String(t.id) === idStr);
+          const tomb = idStr.startsWith("u")
+            ? DB.tombstones.find((t) => t.table === table && t.uid === idStr.slice(1))
+            : DB.tombstones.find((t) => t.table === table && String(t.id) === idStr);
           let resolved = true;
           if (map && tomb) {
             const docId = tomb.docId ?? null;
@@ -3019,7 +3115,8 @@
         const map = mapFor(table);
         if (!map) { dirty.delete(key); continue; }
         let row = null;
-        if (map.table === "studentMaterials") row = DB.tables.studentMaterials.find((r) => String(r.studentId) === idStr) ?? null;
+        if (idStr.startsWith("u")) row = DB.tables[table].find((r) => r.uid === idStr.slice(1)) ?? null;
+        else if (map.table === "studentMaterials") row = DB.tables.studentMaterials.find((r) => String(r.studentId) === idStr) ?? null;
         else if (map.findBy && (map.table === "attendance" || map.table === "monthStatus" || map.table === "teacherEnrollments" || map.table === "grades")) {
           row = DB.tables[table].find((r) => String(map.keyOf(r)) === idStr) ?? null;
           // markDirty guardó el id numérico; para estas tablas se busca también por id.
@@ -3350,6 +3447,16 @@
       try {
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
           && !localStorage.getItem("mge_uid_migrated_v1")) {
+          // ANTES de asignar identidades nuevas: bajada COMPLETA (sin
+          // marca de agua) de las colecciones con uid. Si otro equipo ya
+          // migró estos registros, sus documentos-uid se adoptan en la
+          // fusión y aquí ya no queda nada que migrar; asignar un uid
+          // nuevo sin mirar era la DOBLE identidad (el mismo registro
+          // con un uid por equipo, duplicándose en cada cruce).
+          for (const map of CLOUD_MAP) {
+            if (!UID_TABLES.has(map.table)) continue;
+            await pullCollection(map, null, true).catch(() => {});
+          }
           let migrated = 0;
           for (const map of CLOUD_MAP) {
             if (!UID_TABLES.has(map.table)) continue;
@@ -3360,7 +3467,13 @@
                 : map.table === "paymentApplications" ? `a${row.id}`
                 : String(row.id);
               row.uid = crypto.randomUUID();
-              DB.tombstones.push({ table: map.table, id: row.id, docId: legacyDocId, updatedAt: nowMs() });
+              // El cambio de identidad ES un cambio: lleva marca NUEVA.
+              // Con la marca vieja, el documento migrado quedaba por
+              // debajo de la marca de agua de los demás equipos y su
+              // bajada incremental no lo veía JAMÁS — el registro solo
+              // existía como tumba del alias y el otro equipo lo perdía.
+              row.updatedAt = nowMs();
+              DB.tombstones.push({ table: map.table, id: row.id, docId: legacyDocId, uid: null, updatedAt: nowMs() });
               dirty.add(`del:${map.table}:${row.id}`);
               markDirty(map.table, row.id);
               migrated += 1;
@@ -3368,6 +3481,36 @@
           }
           if (migrated > 0) { scheduleSave(); await pushDirty(); }
           localStorage.setItem("mge_uid_migrated_v1", "1");
+        }
+        // Paso de las tablas HIJAS (una vez por equipo): sus documentos
+        // se nombraban con el número LOCAL del estudiante; ahora se
+        // nombran con su uid. Se condena el documento legado de cada
+        // fila cuyo estudiante ya tiene uid y la fila se republica bajo
+        // su docId nuevo — sin esto, la nube guardaba dos copias de
+        // cada asistencia/nota/material (una por numeración) para
+        // siempre.
+        if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
+          && !localStorage.getItem("mge_child_migrated_v1")) {
+          const legacyChildDocId = (table, row) => table === "attendance" ? `${row.studentId}__${row.date}`
+            : table === "monthStatus" ? `${row.studentId}__${row.year}__${row.month}`
+            : table === "grades" ? `${row.studentId}__${row.subject}__${row.period}`
+            : `${row.studentId}`;
+          let childMoved = 0;
+          for (const map of CLOUD_MAP) {
+            if (!["attendance", "monthStatus", "grades", "studentMaterials"].includes(map.table)) continue;
+            for (const row of DB.tables[map.table]) {
+              if (!studentUidOf(row.studentId)) continue;
+              const legacyDocId = legacyChildDocId(map.table, row);
+              if (legacyDocId === map.docId(row)) continue;
+              const tombId = map.table === "studentMaterials" ? row.studentId : row.id;
+              DB.tombstones.push({ table: map.table, id: tombId, docId: legacyDocId, uid: null, updatedAt: nowMs() });
+              dirty.add(`del:${map.table}:${tombId}`);
+              markDirty(map.table, map.table === "studentMaterials" ? row.studentId : row.id);
+              childMoved += 1;
+            }
+          }
+          if (childMoved > 0) { scheduleSave(); await pushDirty(); }
+          localStorage.setItem("mge_child_migrated_v1", "1");
         }
       } catch { /* la migración se reintenta en la próxima entrada */ }
       // P22: AUTOCURACIÓN del marcador de fundación. El marcador
