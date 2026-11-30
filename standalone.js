@@ -1614,11 +1614,22 @@
       requireRole(info, ["Administradora"]);
       const ids = DB.tables.students.filter((s) => s.isExample === 1).map((s) => s.id);
       if (ids.length > 0) {
-        for (const t of ["attendance", "monthStatus", "payments", "moraPayments", "achievements", "grades"]) {
+        for (const t of ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades"]) {
           for (const r of [...DB.tables[t]]) if (ids.includes(r.studentId)) deleteRow(t, r.id);
         }
         for (const r of [...DB.tables.studentMaterials]) if (ids.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
         for (const id of ids) deleteRow("students", id);
+      }
+      // Arranque EN BLANCO (lote 2026-11-30): la carga real no hereda
+      // NINGUNA actividad de la etapa de ejemplo — ni bloques de
+      // horario armados, ni prospectos, ni actividades de calendario,
+      // ni bandeja de importación, ni conteos de matrícula por
+      // maestra, ni historial, ni recordatorios marcados. Las
+      // maestras reales conservan sus ASIGNACIONES pero quedan sin
+      // estudiantes vinculados. El historial se limpia ANTES de
+      // registrar los movimientos de ESTA carga (que sí son reales).
+      for (const t of ["scheduleEntries", "crmProspects", "calendarEvents", "importRows", "teacherEnrollments", "historyLog", "reminderAcks"]) {
+        for (const r of [...DB.tables[t]]) deleteRow(t, r.id ?? r.studentId);
       }
       for (const r of args.rows) {
         const rowMissing = [...(!r.grade ? ["grade"] : []), ...(!r.entryDate ? ["entryDate"] : [])];
@@ -1642,7 +1653,16 @@
           roleName: info.role, date: r.entryDate,
         })));
       setSetting("example_mode", "0");
-      setSetting("cobros_start", "2026-12");
+      // Sin compuerta de fecha (lote 2026-11-30, reemplaza la regla
+      // del 1/12/2026): el piso contable es el mes de INICIO DEL CICLO
+      // ESCOLAR vigente (la fecha de inicio de clases configurada, o
+      // septiembre del ciclo en curso) y cada estudiante cuenta desde
+      // SU mes de ingreso. Los registros reales de meses anteriores a
+      // la carga cuentan con todas sus consecuencias.
+      const syCfg = parseSchoolYearConfig(getSettingsMap());
+      const todayS = todayISO();
+      const currentSY = schoolYearForISO(syCfg.startDate && todayS >= syCfg.startDate ? syCfg.startDate : todayS);
+      setSetting("cobros_start", syCfg.startDate ? syCfg.startDate.slice(0, 7) : `${currentSY.split("-")[0]}-09`);
       for (const t of DB.tables.teachers) if (t.isExample === 1) updateRow("teachers", t.id, { isExample: 0 });
       return { loaded: args.rows.length };
     },
@@ -1855,13 +1875,40 @@
       if (hasMonthly) {
         // Aplicación por meses: primero lo más antiguo que se deba y el
         // excedente hacia los meses siguientes, cada uno a SU cuota.
+        // Vigencia (lote 2026-11-30, espejo del servidor): antes del
+        // mes de ingreso del estudiante no se aplica nada, SALVO al
+        // mes cobrado expresamente; y si ese mes es anterior al
+        // arranque contable, la aplicación empieza en él — ninguna
+        // compuerta de fecha pone en cero un pago real.
+        const stu = DB.tables.students.find((s) => s.id === args.studentId);
+        const firstMonthStr = (stu?.entryDate ? stu.entryDate.slice(0, 7) : null)
+          ?? (stu ? isoFromTs(stu.createdAt).slice(0, 7) : null);
+        const [fY = 0, fM = 0] = firstMonthStr ? firstMonthStr.split("-").map(Number) : [];
+        const beforeFirstMonth = (yy, mm) => firstMonthStr !== null && (yy < fY || (yy === fY && mm < fM));
         const [csY = 2026, csM = 10] = String(settingsMap["cobros_start"] ?? "2026-10").split("-").map(Number);
         let remaining = monthlyMoney;
-        let y = csY; let m = csM; let guard = 0;
+        // Inicio sin compuerta (espejo del servidor, corrección
+        // 2026-11-30): el mes MÁS TEMPRANO entre el arranque contable,
+        // el ingreso del estudiante y su registro real más antiguo
+        // (estado de mes o aplicación previa), con el único piso del
+        // septiembre que abre el ciclo de cobros_start.
+        const floorIdx = (csM >= 9 ? csY : csY - 1) * 12 + 8;
+        let startIdx = csY * 12 + (csM - 1);
+        const lowerStartTo = (yy, mm) => {
+          const i = yy * 12 + (mm - 1);
+          if (i < startIdx) startIdx = Math.max(i, floorIdx);
+        };
+        if (firstMonthStr) lowerStartTo(fY, fM);
+        for (const r of DB.tables.monthStatus) if (r.studentId === args.studentId) lowerStartTo(r.year, r.month);
+        for (const r of DB.tables.paymentApplications) if (r.studentId === args.studentId) lowerStartTo(r.year, r.month);
+        let y = Math.floor(startIdx / 12); let m = (startIdx % 12) + 1; let guard = 0;
+        if (y * 12 + m > args.year * 12 + args.month) { y = args.year; m = args.month; }
         while (remaining > 0 && guard < 48) {
           guard += 1;
           const cuotaM = priceForMonthSA(history, y, m).cuota;
-          const due = cuotaM - appliedOf(y, m);
+          const due = beforeFirstMonth(y, m) && !(y === args.year && m === args.month)
+            ? 0
+            : cuotaM - appliedOf(y, m);
           if (due > 0) {
             const put = Math.min(remaining, due);
             insertRow("paymentApplications", { paymentId, studentId: args.studentId, year: y, month: m, amount: put });
