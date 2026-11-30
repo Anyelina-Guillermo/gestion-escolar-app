@@ -196,7 +196,7 @@
     // dejaban equipos con tablas vacías y marcas altas (los datos
     // «desaparecían» en ese equipo). `cloudAlerts` guarda las alertas de
     // la nube SOLO para mostrarlas (B4: jamás alimentan el bloqueo).
-    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {} };
+    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {} };
   }
   // Banderas de pasos únicos (migraciones, deduplicación): viven en la
   // base; el localStorage heredado se respeta como respaldo de lectura.
@@ -335,10 +335,38 @@
   // numérica y la forma uid cuentan una sola vez). Una base enferma con
   // ~25 mil claves queda reducida a su trabajo real antes de subir.
   let queueSanitizeReport = null;
-  function sanitizeDirtyQueue() {
+  function sanitizeDirtyQueue(recordReport = true) {
     if (!DB) return;
     const before = dirty.size;
-    if (before === 0) { queueSanitizeReport = { before: 0, after: 0 }; return; }
+    if (before === 0) { if (recordReport) queueSanitizeReport = { before: 0, after: 0 }; return; }
+    // ÍNDICES POR TABLA, construidos UNA sola vez (mge-v18): la primera
+    // versión resolvía CADA clave con barridos completos de su tabla
+    // (en las tablas con findBy, construyendo la clave de texto de cada
+    // fila en cada barrido). Medido en el arnés de base enferma: 11,3 s
+    // de bloqueo antes de la primera pintura con ~25 mil claves y ~21
+    // mil filas — en el teléfono de la dueña, la pantalla de carga
+    // tardó ~66 s. Con índices, el saneamiento entero es O(claves +
+    // filas) y baja a decenas de milisegundos.
+    const indexCache = new Map();
+    const indexFor = (table) => {
+      let idx = indexCache.get(table);
+      if (idx) return idx;
+      idx = { byUid: new Map(), byId: new Map(), byKey: new Map() };
+      const map = mapFor(table);
+      for (const r of DB.tables[table] ?? []) {
+        if (r.uid != null && !idx.byUid.has(String(r.uid))) idx.byUid.set(String(r.uid), r);
+        if (r.id != null && !idx.byId.has(String(r.id))) idx.byId.set(String(r.id), r);
+        if (map) { try { const k = String(map.keyOf(r)); if (!idx.byKey.has(k)) idx.byKey.set(k, r); } catch { /* fila incompleta: no indexa */ } }
+      }
+      indexCache.set(table, idx);
+      return idx;
+    };
+    const tombByUid = new Set();
+    const tombById = new Set();
+    for (const t of DB.tombstones) {
+      if (t.uid != null) tombByUid.add(`${t.table}|${t.uid}`);
+      tombById.add(`${t.table}|${t.id}`);
+    }
     const kept = new Set();
     const canonicalSeen = new Set();
     for (const key of [...dirty]) {
@@ -346,8 +374,8 @@
       if (key.startsWith("del:")) {
         const [, table, idStr] = key.split(":");
         const hasTomb = idStr?.startsWith("u")
-          ? DB.tombstones.some((t) => t.table === table && t.uid === idStr.slice(1))
-          : DB.tombstones.some((t) => t.table === table && String(t.id) === idStr);
+          ? tombByUid.has(`${table}|${idStr.slice(1)}`)
+          : tombById.has(`${table}|${idStr}`);
         if (hasTomb) kept.add(key);
         continue;
       }
@@ -357,12 +385,12 @@
       const rest = key.slice(idx + 1);
       const map = mapFor(table);
       if (!map) continue; // tabla que ya no sincroniza como viva
-      const rows = DB.tables[table] ?? [];
+      const tIdx = indexFor(table);
       let row = null;
-      if (rest.startsWith("u")) row = rows.find((r) => r.uid === rest.slice(1)) ?? null;
-      else if (map.table === "studentMaterials") row = rows.find((r) => String(r.studentId) === rest) ?? null;
-      else if (map.findBy) row = rows.find((r) => String(map.keyOf(r)) === rest) ?? rows.find((r) => String(r.id) === rest) ?? null;
-      else row = rows.find((r) => String(r.id) === rest) ?? null;
+      if (rest.startsWith("u")) row = tIdx.byUid.get(rest.slice(1)) ?? null;
+      else if (map.table === "studentMaterials") row = tIdx.byKey.get(rest) ?? null;
+      else if (map.findBy) row = tIdx.byKey.get(rest) ?? tIdx.byId.get(rest) ?? null;
+      else row = tIdx.byId.get(rest) ?? null;
       if (!row) continue; // zombi: el registro ya no existe en este equipo
       const canonical = dirtyKeyFor(table, row.id);
       if (canonicalSeen.has(canonical)) continue; // duplicada del mismo registro
@@ -371,7 +399,11 @@
     }
     dirty.clear();
     for (const k of kept) dirty.add(k);
-    queueSanitizeReport = { before, after: dirty.size };
+    // El REPORTE es el del saneamiento AL CARGAR (contrato del arnés
+    // queue-audit): los re-saneamientos posteriores (limpieza de
+    // arranque, pasada de limpieza) compactan la cola en silencio —
+    // el contador «Sin subir» lee el tamaño vivo, no este reporte.
+    if (recordReport) queueSanitizeReport = { before, after: dirty.size };
     if (dirty.size !== before) scheduleSave();
   }
   // PODA SEGURA DE TUMBAS (I-2): las tumbas confirmadas se retiran al
@@ -400,6 +432,7 @@
     if (!DB || typeof DB !== "object" || !DB.tables) DB = emptyDb();
     for (const t of TABLES) { if (!Array.isArray(DB.tables[t])) DB.tables[t] = []; if (typeof DB.seq[t] !== "number") DB.seq[t] = DB.tables[t].reduce((m, r) => Math.max(m, r.id ?? 0), 0); }
     if (!Array.isArray(DB.tombstones)) DB.tombstones = [];
+    if (!DB.uidAliases || typeof DB.uidAliases !== "object") DB.uidAliases = {};
     if (!DB.pullWm || typeof DB.pullWm !== "object") DB.pullWm = {};
     if (!DB.flags || typeof DB.flags !== "object") DB.flags = {};
     if (!DB.cloudAlerts || typeof DB.cloudAlerts !== "object") DB.cloudAlerts = {};
@@ -415,6 +448,18 @@
       }
     } catch { /* sin marcas heredadas */ }
     pullWm = DB.pullWm;
+    // MARCAS IMPOSIBLES (mge-v18): una marca de agua por encima de
+    // «ahora» (+5 min de holgura por relojes distintos entre equipos)
+    // solo puede ser veneno de un reloj adelantado en la era del bucle:
+    // con ella, la bajada incremental no trae NADA jamás (todo lo real
+    // es «más viejo» que la marca) y el equipo se queda sordo — los
+    // registros «desaparecen» de este equipo aunque la nube los tenga.
+    // Se reinicia a 0: la próxima bajada es completa y la fusión por
+    // contenido (LWW) la hace segura.
+    const wmCeil = nowMs() + 5 * 60 * 1000;
+    for (const k of Object.keys(DB.pullWm)) {
+      if (typeof DB.pullWm[k] !== "number" || !(DB.pullWm[k] >= 0) || DB.pullWm[k] > wmCeil) DB.pullWm[k] = 0;
+    }
     // La cola de subida guardada en la foto vuelve a la memoria: es el
     // trabajo que quedó pendiente al cerrar/recargar (ver persistDb).
     if (Array.isArray(DB.pending)) {
@@ -440,6 +485,16 @@
     DB.tables.moraPayments = DB.tables.moraPayments.filter((m) => m && m.originYear != null && m.originMonth != null);
     for (const m of DB.tables.moraPayments) m.amount = Number(m.amount) || 0;
     dbReadyResolve();
+    // LIMPIEZA DE ARRANQUE DIFERIDA (mge-v18): la deduplicación por
+    // contenido corre DESPUÉS de liberar la entrada (la primera pintura
+    // manda: en la base enferma de la dueña, hacerlo antes de responder
+    // sumaba su coste a la pantalla de carga). Va en trozos que ceden
+    // el hilo, sin tumbas (la convergencia con la nube la completan la
+    // fusión por clave natural de la bajada y la pasada de la entrada,
+    // que ya no encuentra copias locales) y al terminar re-sanea la
+    // cola: las claves de las copias colapsadas quedan zombi, salen, y
+    // el distintivo «Sin subir» pasa a mostrar el pendiente REAL.
+    void bootCleanup();
   })();
 
   // ------------------------------------------------------------------ ajustes
@@ -2680,7 +2735,9 @@
       const level = ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(args.grade) ? "Inicial" : "Primaria";
       const inserted = insertRow("students", {
         firstNames: args.firstNames, lastNames: args.lastNames, sex: args.sex, level,
-        grade: args.grade, section: args.section, tanda: args.tanda, type: "Nuevo",
+        // El pase del CRM crea al estudiante con su tipo natural: «Inscrito»
+        // (viene de completar la admisión; el alta manual nace «Nuevo»).
+        grade: args.grade, section: args.section, tanda: args.tanda, type: "Inscrito",
         entryDate: args.entryDate, guardianPhone: null, missing: "[]", status: "activo", isExample: 0, createdAt: nowMs(),
       });
       writeHistory([{
@@ -2985,6 +3042,9 @@
       // S-5: cuántas claves traía la cola al cargar y cuántas quedaron
       // tras el auto-saneo (el trabajo real); null si aún no se cargó.
       queueSanitized: queueSanitizeReport,
+      // mge-v18: copias colapsadas por la limpieza de arranque diferida
+      // (null mientras no corre; la entrada nunca la espera).
+      bootCleanup: bootCleanupReport,
     };
   }
   function cloudConfigured() {
@@ -3186,8 +3246,62 @@
   }
   function mapFor(table) { return CLOUD_MAP.find((m) => m.table === table) ?? null; }
 
+  // ── CONTEXTO DE FUSIÓN INDEXADO (mge-v18) ─────────────────────────
+  // Fusionar documento a documento con barridos (find) por documento
+  // es cuadrático: la bajada completa de una base enferma (~21 mil
+  // documentos sobre ~21 mil filas) tardó 12,3 s medidos en el arnés,
+  // en tramos síncronos tan largos que ni el temporizador de 4 s de
+  // sessionInfo podía disparar — la pantalla de carga esperaba a la
+  // tormenta entera. El contexto indexa la tabla UNA vez por bajada
+  // (por uid, por id, por clave compuesta, por clave natural y por
+  // docId) y se mantiene al día con cada alta/cambio/baja de la propia
+  // bajada: cada fusión pasa a ser O(1) con la misma semántica «el
+  // primero que casa» de los barridos.
+  function makeMergeCtx(map) {
+    const ctx = { byUid: new Map(), byId: new Map(), byKey: new Map(), byNatural: new Map(), byDocId: new Map(), studentByUid: new Map() };
+    for (const s of DB.tables.students) if (s.uid != null && !ctx.studentByUid.has(s.uid)) ctx.studentByUid.set(s.uid, s);
+    // Los alias de generaciones colapsadas resuelven a su conservado.
+    for (const [loserUid, keeperUid] of Object.entries(DB.uidAliases ?? {})) {
+      const keeper = ctx.studentByUid.get(keeperUid);
+      if (keeper && !ctx.studentByUid.has(loserUid)) ctx.studentByUid.set(loserUid, keeper);
+    }
+    for (const r of DB.tables[map.table]) mergeCtxAdd(ctx, map, r);
+    return ctx;
+  }
+  function mergeCtxKeys(map, row) {
+    const out = {};
+    try { out.key = String(map.keyOf(row)); } catch { /* fila incompleta */ }
+    try { out.doc = map.docId(row); } catch { /* fila incompleta */ }
+    if (map.naturalKey) { try { out.nat = map.naturalKey(row); } catch { /* fila incompleta */ } }
+    return out;
+  }
+  function mergeCtxAdd(ctx, map, row) {
+    if (row.uid != null && !ctx.byUid.has(row.uid)) ctx.byUid.set(row.uid, row);
+    if (row.id != null && !ctx.byId.has(row.id)) ctx.byId.set(row.id, row);
+    const k = mergeCtxKeys(map, row);
+    if (k.key !== undefined && !ctx.byKey.has(k.key)) ctx.byKey.set(k.key, row);
+    if (k.doc !== undefined && !ctx.byDocId.has(k.doc)) ctx.byDocId.set(k.doc, row);
+    if (k.nat !== undefined && !ctx.byNatural.has(k.nat)) ctx.byNatural.set(k.nat, row);
+  }
+  function mergeCtxRemove(ctx, map, row) {
+    // Al retirar una fila, si otra fila comparte la misma clave, el
+    // índice pasa a apuntar a ESA (el barrido original la encontraría).
+    const refill = (mp, key, pick) => {
+      if (key === undefined || mp.get(key) !== row) return;
+      mp.delete(key);
+      for (const r of DB.tables[map.table]) { if (r !== row && pick(r) === key) { mp.set(key, r); break; } }
+    };
+    if (row.uid != null) refill(ctx.byUid, row.uid, (r) => r.uid);
+    if (row.id != null) refill(ctx.byId, row.id, (r) => r.id);
+    const k = mergeCtxKeys(map, row);
+    refill(ctx.byKey, k.key, (r) => { try { return String(map.keyOf(r)); } catch { return undefined; } });
+    refill(ctx.byDocId, k.doc, (r) => { try { return map.docId(r); } catch { return undefined; } });
+    refill(ctx.byNatural, k.nat, (r) => { try { return map.naturalKey ? map.naturalKey(r) : undefined; } catch { return undefined; } });
+  }
+  function mergeCtxRefresh(ctx, map, row) { mergeCtxRemove(ctx, map, row); mergeCtxAdd(ctx, map, row); }
+
   // Fusiona un documento de la nube en la tabla local: gana el updatedAt mayor.
-  function mergeRemoteDoc(map, docId, data) {
+  function mergeRemoteDoc(map, docId, data, ctx = null) {
     // Corrección P13/P14 (NaN y duplicados): la colección «pagos» guarda
     // DOS tipos de documento (pagos y moras, distinguidos por `tipo` y
     // por el prefijo del id). Sin este filtro, una mora se fusionaba en
@@ -3206,11 +3320,20 @@
     // Sin traducir, la misma asistencia/nota/material se creaba dos
     // veces (una por cada numeración) y los conjuntos nunca convergían.
     if (studentUid != null) {
-      const stu = DB.tables.students.find((s) => s.uid === studentUid);
+      let stu = ctx ? (ctx.studentByUid.get(studentUid) ?? null) : DB.tables.students.find((s) => s.uid === studentUid);
+      // Alias de identidad (mge-v18): el documento hijo trae el uid de
+      // una generación YA COLAPSADA de su estudiante; el alias lo lleva
+      // al conservado y el hijo se fusiona con él, no queda huérfano.
+      if (!stu && DB.uidAliases && DB.uidAliases[studentUid]) {
+        stu = DB.tables.students.find((s) => s.uid === DB.uidAliases[studentUid]) ?? null;
+      }
       if (stu) fields.studentId = stu.id;
     }
     let local = null;
-    if (map.findBy) local = map.findBy(rows, fields) ?? null;
+    if (map.findBy) {
+      if (ctx) { try { local = ctx.byKey.get(String(map.keyOf(fields))) ?? null; } catch { local = null; } }
+      else local = map.findBy(rows, fields) ?? null;
+    }
     // S-1: identidad por CONTENIDO — un documento con la misma clave
     // natural que una fila local ES el mismo estudiante/maestra aunque
     // traiga otro uid (otra «generación» de identidad): se fusiona en la
@@ -3219,7 +3342,7 @@
     let identityClash = false;
     if (!local && map.naturalKey) {
       const nk = map.naturalKey(fields);
-      local = rows.find((r) => map.naturalKey(r) === nk) ?? null;
+      local = ctx ? (ctx.byNatural.get(nk) ?? null) : (rows.find((r) => map.naturalKey(r) === nk) ?? null);
       if (local && fields.uid && local.uid && fields.uid !== local.uid) identityClash = true;
     }
     // C-2: la identidad en la nube es el uid. Se busca primero por uid y
@@ -3227,9 +3350,12 @@
     // aún sin uid). El legado por número SOLO casa con filas que todavía
     // no tienen uid: casar por número con una fila que ya tiene OTRO uid
     // pisaría un registro distinto con este — eso era el bug C-2.
-    if (!local && fields.uid) local = rows.find((r) => r.uid === fields.uid) ?? null;
-    if (!local) local = rows.find((r) => map.docId(r) === docId) ?? null;
-    if (!local) local = rows.find((r) => !r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    if (!local && fields.uid) local = ctx ? (ctx.byUid.get(fields.uid) ?? null) : (rows.find((r) => r.uid === fields.uid) ?? null);
+    if (!local) local = ctx ? (ctx.byDocId.get(docId) ?? null) : (rows.find((r) => map.docId(r) === docId) ?? null);
+    if (!local) {
+      if (ctx) { const cand = ctx.byKey.get(String(fields.id ?? docId)) ?? null; local = cand && !cand.uid ? cand : null; }
+      else local = rows.find((r) => !r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+    }
     // ALIAS LEGADO (arreglo del bucle 29-11-2026): un documento SIN uid
     // es la identidad VIEJA (numérica) de un registro. Si la fila local
     // con ese número ya tiene uid, son el MISMO registro visto por su
@@ -3243,11 +3369,12 @@
     // CON uid jamás entra por esta puerta: ese sí sería otro registro.
     let aliasLocal = null;
     if (!local && !fields.uid && !map.findBy) {
-      aliasLocal = rows.find((r) => r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
+      if (ctx) { const cand = ctx.byKey.get(String(fields.id ?? docId)) ?? null; aliasLocal = cand && cand.uid ? cand : null; }
+      else aliasLocal = rows.find((r) => r.uid && String(map.keyOf(r)) === String(fields.id ?? docId)) ?? null;
     }
     // Adopción: la fila local sin uid que casó con un documento con uid
     // pasa a llevar ESA identidad en adelante.
-    if (local && !local.uid && fields.uid) { local.uid = fields.uid; scheduleSave(); }
+    if (local && !local.uid && fields.uid) { local.uid = fields.uid; if (ctx) mergeCtxRefresh(ctx, map, local); scheduleSave(); }
     if (_deleted) {
       // Una tumba solo mata al registro cuya identidad nombra: si la
       // fila vive bajo OTRO docId (su uid) y la tumba no lleva ese uid,
@@ -3266,6 +3393,7 @@
       if ((target.updatedAt ?? 0) <= remoteUpdated) {
         const i = rows.indexOf(target);
         if (i !== -1) rows.splice(i, 1);
+        if (ctx) mergeCtxRemove(ctx, map, target);
         scheduleSave();
         return true;
       }
@@ -3275,9 +3403,11 @@
       if (remoteUpdated > (aliasLocal.updatedAt ?? 0)) {
         const keepId = aliasLocal.id;
         const keepUid = aliasLocal.uid;
+        if (ctx) mergeCtxRemove(ctx, map, aliasLocal);
         Object.assign(aliasLocal, fields, { updatedAt: remoteUpdated });
         aliasLocal.id = keepId;
         aliasLocal.uid = keepUid;
+        if (ctx) mergeCtxAdd(ctx, map, aliasLocal);
         // El contenido nuevo se republica bajo el docId-uid y el alias
         // numérico queda condenado: la nube conserva UNA identidad.
         DB.tombstones.push({ table: map.table, id: keepId, docId, uid: null, updatedAt: nowMs() });
@@ -3297,9 +3427,17 @@
           // marque borrado y no resucite como copia.
           DB.tombstones.push({ table: map.table, id: local.id, docId: map.docId(local), uid: local.uid, updatedAt: nowMs() });
           dirty.add(`del:${map.table}:u${local.uid}`);
+          // Alias: los hijos de la identidad local perdedora siguen a
+          // la ganadora (mge-v18).
+          if (map.table === "students" && local.uid && fields.uid && local.uid !== fields.uid) {
+            if (!DB.uidAliases) DB.uidAliases = {};
+            DB.uidAliases[local.uid] = fields.uid;
+          }
         }
+        if (ctx) mergeCtxRemove(ctx, map, local);
         Object.assign(local, fields, { updatedAt: remoteUpdated });
         if (keepId != null) local.id = keepId;
+        if (ctx) mergeCtxAdd(ctx, map, local);
         scheduleSave();
         return true;
       }
@@ -3308,6 +3446,12 @@
         // y queda condenado igual (la nube converge a un documento).
         DB.tombstones.push({ table: map.table, id: local.id, docId, uid: fields.uid, updatedAt: nowMs() });
         dirty.add(`del:${map.table}:u${fields.uid}`);
+        // Alias: los hijos de la generación remota perdedora siguen a
+        // la fila conservada (mge-v18).
+        if (map.table === "students" && fields.uid && local.uid && fields.uid !== local.uid) {
+          if (!DB.uidAliases) DB.uidAliases = {};
+          DB.uidAliases[fields.uid] = local.uid;
+        }
         scheduleSave();
       }
       return false;
@@ -3325,8 +3469,9 @@
     // local (un registro distinto), la copia recibe un id local libre:
     // el registro no se pierde ni pisa al otro; su identidad en la nube
     // sigue siendo su uid.
-    if (typeof row.id === "number" && rows.some((r) => r.id === row.id)) row.id = nextId(map.table);
+    if (typeof row.id === "number" && (ctx ? ctx.byId.has(row.id) : rows.some((r) => r.id === row.id))) row.id = nextId(map.table);
     rows.push(row);
+    if (ctx) mergeCtxAdd(ctx, map, row);
     if (typeof row.id === "number") DB.seq[map.table] = Math.max(DB.seq[map.table] ?? 0, row.id);
     scheduleSave();
     return true;
@@ -3362,35 +3507,148 @@
     if (table === "grades") return `${r.subject}|${r.period}`;
     return null;
   }
-  function collapseStudentCopies(loser, keeper, withDelete) {
-    for (const t of STUDENT_CHILD_TABLES) {
-      for (const child of [...DB.tables[t]]) {
-        if (child.studentId !== loser.id) continue;
-        const ck = childNaturalKey(t, child);
-        const clash = ck !== null && DB.tables[t].some((o) => o.studentId === keeper.id && childNaturalKey(t, o) === ck);
-        if (clash) {
-          if (withDelete) deleteRow(t, child.id);
-          else DB.tables[t].splice(DB.tables[t].indexOf(child), 1);
-        } else if (withDelete) updateRow(t, child.id, { studentId: keeper.id });
-        else child.studentId = keeper.id;
+  // Contexto indexado de la deduplicación (mge-v18): la primera versión
+  // resolvía cada copia perdedora con barridos completos de TODAS las
+  // tablas hijas y un `.some` por hijo — cuadrático sobre una base
+  // enferma (~21 mil filas). El contexto se construye UNA vez por
+  // pasada: hijos por estudiante, claves naturales de los hijos de cada
+  // conservado y bloques por nombre de maestra; colapsar pasa a ser
+  // O(filas) con la MISMA semántica de antes.
+  function makeDedupContext(table) {
+    const ctx = { childByStudent: new Map(), keeperKeys: new Map(), materialsByStudent: new Map(), entriesByName: new Map(), enrollmentsByName: new Map() };
+    if (table === "students") {
+      for (const t of STUDENT_CHILD_TABLES) {
+        const byStudent = new Map();
+        for (const r of DB.tables[t]) {
+          const arr = byStudent.get(r.studentId) ?? [];
+          arr.push(r); byStudent.set(r.studentId, arr);
+        }
+        ctx.childByStudent.set(t, byStudent);
+        ctx.keeperKeys.set(t, new Map());
+      }
+      for (const m of DB.tables.studentMaterials) {
+        const arr = ctx.materialsByStudent.get(m.studentId) ?? [];
+        arr.push(m); ctx.materialsByStudent.set(m.studentId, arr);
+      }
+    } else {
+      for (const e of DB.tables.scheduleEntries) {
+        const arr = ctx.entriesByName.get(e.teacherName) ?? [];
+        arr.push(e); ctx.entriesByName.set(e.teacherName, arr);
+      }
+      for (const e of DB.tables.teacherEnrollments) {
+        const arr = ctx.enrollmentsByName.get(e.teacherName) ?? [];
+        arr.push(e); ctx.enrollmentsByName.set(e.teacherName, arr);
       }
     }
-    for (const m of [...DB.tables.studentMaterials]) {
-      if (m.studentId !== loser.id) continue;
-      const keeperHas = DB.tables.studentMaterials.some((o) => o.studentId === keeper.id);
-      if (keeperHas) {
-        if (withDelete) deleteRow("studentMaterials", m.studentId);
-        else DB.tables.studentMaterials.splice(DB.tables.studentMaterials.indexOf(m), 1);
-      } else if (withDelete) {
-        m.studentId = keeper.id; m.updatedAt = nowMs();
-        dirty.add(`studentMaterials:${keeper.id}`);
-        scheduleSave();
-      } else m.studentId = keeper.id;
+    return ctx;
+  }
+  function keeperChildKeys(ctx, t, keeperId) {
+    const perTable = ctx.keeperKeys.get(t);
+    let set = perTable.get(keeperId);
+    if (!set) {
+      set = new Set();
+      for (const r of ctx.childByStudent.get(t).get(keeperId) ?? []) {
+        const ck = childNaturalKey(t, r);
+        if (ck !== null) set.add(ck);
+      }
+      perTable.set(keeperId, set);
+    }
+    return set;
+  }
+  function collapseStudentCopies(loser, keeper, withDelete, ctx) {
+    for (const t of STUDENT_CHILD_TABLES) {
+      const byStudent = ctx.childByStudent.get(t);
+      const children = byStudent.get(loser.id) ?? [];
+      if (children.length === 0) continue;
+      const ckOf = (r) => childNaturalKey(t, r);
+      const keeperSet = keeperChildKeys(ctx, t, keeper.id);
+      const moved = [];
+      for (const child of [...children]) {
+        const ck = ckOf(child);
+        const clash = ck !== null && keeperSet.has(ck);
+        if (clash) {
+          if (withDelete) deleteRow(t, child.id);
+          else { const i = DB.tables[t].indexOf(child); if (i !== -1) DB.tables[t].splice(i, 1); }
+        } else {
+          if (withDelete) updateRow(t, child.id, { studentId: keeper.id });
+          else child.studentId = keeper.id;
+          if (ck !== null) keeperSet.add(ck);
+          moved.push(child);
+        }
+      }
+      byStudent.set(loser.id, []);
+      if (moved.length > 0) {
+        const kArr = byStudent.get(keeper.id) ?? [];
+        kArr.push(...moved);
+        byStudent.set(keeper.id, kArr);
+      }
+    }
+    const mats = ctx.materialsByStudent.get(loser.id) ?? [];
+    if (mats.length > 0) {
+      const keeperHas = (ctx.materialsByStudent.get(keeper.id) ?? []).length > 0;
+      const movedM = [];
+      for (const m of [...mats]) {
+        if (keeperHas) {
+          if (withDelete) deleteRow("studentMaterials", m.studentId);
+          else { const i = DB.tables.studentMaterials.indexOf(m); if (i !== -1) DB.tables.studentMaterials.splice(i, 1); }
+        } else if (withDelete) {
+          m.studentId = keeper.id; m.updatedAt = nowMs();
+          dirty.add(`studentMaterials:${keeper.id}`);
+          scheduleSave();
+          movedM.push(m);
+        } else { m.studentId = keeper.id; movedM.push(m); }
+      }
+      ctx.materialsByStudent.set(loser.id, []);
+      if (movedM.length > 0) ctx.materialsByStudent.set(keeper.id, movedM);
+    }
+    // ALIAS DE IDENTIDAD (mge-v18): la identidad perdedora queda
+    // apuntando a la conservada. Los documentos HIJOS de la copia
+    // (asistencias, notas, meses) viajan con el uid de SU generación:
+    // sin alias, al bajar ya no encuentran a su estudiante (la copia
+    // se colapsó en el arranque) y quedarían huérfanos en vez de
+    // fusionarse con el conservado, como hacía la pasada de entrada.
+    if (loser.uid && keeper.uid && loser.uid !== keeper.uid) {
+      if (!DB.uidAliases) DB.uidAliases = {};
+      DB.uidAliases[loser.uid] = keeper.uid;
     }
     if (withDelete) deleteRow("students", loser.id);
     else { const i = DB.tables.students.indexOf(loser); if (i !== -1) DB.tables.students.splice(i, 1); }
   }
-  function dedupByNaturalKey(table, withDelete) {
+  function collapseOneGroup(table, group, withDelete, ctx) {
+    if (group.length < 2) return 0;
+    const keeper = pickKeeper(group);
+    if (!keeper) return 0;
+    let collapsed = 0;
+    for (const loser of group) {
+      if (loser === keeper) continue;
+      if (table === "students") collapseStudentCopies(loser, keeper, withDelete, ctx);
+      else {
+        // Maestras: lo que cuelga del nombre (bloques de horario y
+        // conteos) pasa al nombre conservado, y la vinculación de
+        // cuenta también si la conservada no tiene la suya.
+        if (loser.name !== keeper.name) {
+          for (const e of ctx.entriesByName.get(loser.name) ?? []) {
+            if (e.teacherName !== loser.name) continue;
+            if (withDelete) updateRow("scheduleEntries", e.id, { teacherName: keeper.name });
+            else e.teacherName = keeper.name;
+          }
+          for (const e of ctx.enrollmentsByName.get(loser.name) ?? []) {
+            if (e.teacherName === loser.name) e.teacherName = keeper.name;
+          }
+        }
+        if (loser.userId && !keeper.userId) {
+          if (withDelete) updateRow("teachers", keeper.id, { userId: loser.userId });
+          else keeper.userId = loser.userId;
+        }
+        if (withDelete) deleteRow("teachers", loser.id);
+        else { const i = DB.tables.teachers.indexOf(loser); if (i !== -1) DB.tables.teachers.splice(i, 1); }
+      }
+      collapsed += 1;
+    }
+    if (withDelete && collapsed > 0) markDirty(table, keeper.id);
+    return collapsed;
+  }
+  function dedupGroupsOf(table) {
     const keyOf = table === "students" ? studentNaturalKey : teacherNaturalKey;
     const groups = new Map();
     for (const r of DB.tables[table]) {
@@ -3398,42 +3656,48 @@
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(r);
     }
+    return [...groups.values()];
+  }
+  function dedupByNaturalKey(table, withDelete) {
+    const ctx = makeDedupContext(table);
     let collapsed = 0;
-    for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      const keeper = pickKeeper(group);
-      if (!keeper) continue;
-      for (const loser of group) {
-        if (loser === keeper) continue;
-        if (table === "students") collapseStudentCopies(loser, keeper, withDelete);
-        else {
-          // Maestras: lo que cuelga del nombre (bloques de horario y
-          // conteos) pasa al nombre conservado, y la vinculación de
-          // cuenta también si la conservada no tiene la suya.
-          for (const e of [...DB.tables.scheduleEntries]) {
-            if (e.teacherName === loser.name && loser.name !== keeper.name) {
-              if (withDelete) updateRow("scheduleEntries", e.id, { teacherName: keeper.name });
-              else e.teacherName = keeper.name;
-            }
-          }
-          for (const e of [...DB.tables.teacherEnrollments]) {
-            if (e.teacherName === loser.name && loser.name !== keeper.name) e.teacherName = keeper.name;
-          }
-          if (loser.userId && !keeper.userId) {
-            if (withDelete) updateRow("teachers", keeper.id, { userId: loser.userId });
-            else keeper.userId = loser.userId;
-          }
-          if (withDelete) deleteRow("teachers", loser.id);
-          else { const i = DB.tables.teachers.indexOf(loser); if (i !== -1) DB.tables.teachers.splice(i, 1); }
-        }
-        collapsed += 1;
-      }
-      if (withDelete) markDirty(table, keeper.id);
+    for (const group of dedupGroupsOf(table)) collapsed += collapseOneGroup(table, group, withDelete, ctx);
+    return collapsed;
+  }
+  // Variante EN TROZOS (mge-v18): la misma pasada, pero cediendo el
+  // hilo entre grupos para no congelar la pantalla en una base grande.
+  // La usa la limpieza de arranque diferida (tras la primera pintura).
+  async function dedupByNaturalKeyChunked(table, withDelete) {
+    const ctx = makeDedupContext(table);
+    let collapsed = 0;
+    let n = 0;
+    for (const group of dedupGroupsOf(table)) {
+      collapsed += collapseOneGroup(table, group, withDelete, ctx);
+      n += 1;
+      if (n % 20 === 0) await new Promise((r) => setTimeout(r, 0));
     }
     return collapsed;
   }
   function notifyUiRefresh() {
     try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
+  }
+  // Avance discreto de la limpieza de arranque (visible en getData →
+  // cloudSync.bootCleanup): cuántas copias colapsó en este equipo.
+  let bootCleanupReport = null;
+  async function bootCleanup() {
+    // Cede el hilo antes de empezar: la entrada nunca espera a esto.
+    await new Promise((r) => setTimeout(r, 0));
+    if (!DB) return;
+    try {
+      const cs = await dedupByNaturalKeyChunked("students", false);
+      const ct = await dedupByNaturalKeyChunked("teachers", false);
+      bootCleanupReport = { students: cs, teachers: ct };
+      if (cs + ct > 0) {
+        sanitizeDirtyQueue(false);
+        scheduleSave();
+        notifyUiRefresh();
+      }
+    } catch { /* la pasada de la entrada (con tumbas) reintenta al entrar */ }
   }
   // C-6 (consolidación 29-11-2026): marcas de agua de bajada por
   // colección — SOLO de este equipo (localStorage; jamás se sincronizan:
@@ -3476,31 +3740,45 @@
     const snap = await q.get();
     let changed = false;
     const seen = new Set();
+    // Claves naturales vistas en ESTA bajada (para la poda de ejemplo
+    // de pullAll: un registro cuyo CONTENIDO está en la nube jamás se
+    // poda, aunque su identidad local sea otra generación).
+    const seenKeys = map.naturalKey ? new Set() : null;
     // Solo cuando la limpieza lo pide: la foto docId → datos de ESTA
     // bajada, para derivar el trabajo pendiente contra lo que la nube
     // YA refleja (limpieza reanudable, mge-v13) sin releer la colección.
     const docs = wantDocs ? new Map() : null;
     let maxSeen = wm;
-    for (const d of snap.docs) {
+    // Fusión EN TROZOS con contexto indexado (mge-v18): la tormenta de
+    // fusiones de una bajada completa ya no ahoga el hilo — cada 250
+    // documentos se cede el turno (temporizadores, toques y las
+    // respuestas de la app se intercalan) y cada fusión es O(1).
+    const mergeCtx = makeMergeCtx(map);
+    const docList = snap.docs;
+    for (let i = 0; i < docList.length; i++) {
+      const d = docList[i];
       seen.add(d.id);
       const data = d.data();
       if (docs) docs.set(d.id, data);
+      if (seenKeys && data && !data._deleted) { try { seenKeys.add(map.naturalKey(data)); } catch { /* doc incompleto */ } }
       if (typeof data?.updatedAt === "number" && data.updatedAt > maxSeen) maxSeen = data.updatedAt;
-      if (mergeRemoteDoc(map, d.id, data)) changed = true;
+      if (mergeRemoteDoc(map, d.id, data, mergeCtx)) changed = true;
+      if (i > 0 && i % 250 === 0) await new Promise((r) => setTimeout(r, 0));
     }
     if (maxSeen > (pullWm[map.table] ?? 0)) { pullWm[map.table] = maxSeen; savePullWm(); }
     if (changed) notifyUiRefresh();
-    return { seen, full: wm === 0, docs };
+    return { seen, seenKeys, full: wm === 0, docs };
   }
   async function pullAll(role, teacherRec, forceFull = false) {
     if (cloud.mode !== "cloud") return;
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
     let studentCloudIds = null; // ids de «estudiantes» vistos en la nube
+    let studentSeenKeys = null; // claves naturales vistas en la nube
     let studentPullFull = false; // ¿la bajada de estudiantes fue COMPLETA?
     const pushJob = (map, groups) => {
       if (map.table === "students") {
-        jobs.push(pullCollection(map, groups, forceFull).then((res) => { if (res?.seen) studentCloudIds = res.seen; if (res?.full) studentPullFull = true; }).catch(() => {}));
+        jobs.push(pullCollection(map, groups, forceFull).then((res) => { if (res?.seen) studentCloudIds = res.seen; if (res?.seenKeys) studentSeenKeys = res.seenKeys; if (res?.full) studentPullFull = true; }).catch(() => {}));
       } else {
         jobs.push(pullCollection(map, groups, forceFull).catch(() => {}));
       }
@@ -3597,7 +3875,19 @@
     // bajada» no significa «no existe en la nube» — podar con una foto
     // parcial borraba registros buenos de este equipo.
     if (role !== "Maestra" && studentPullFull && studentCloudIds && studentCloudIds.size > 0 && (getSettingsMap()["example_mode"] ?? "1") === "1") {
-      const doomed = DB.tables.students.filter((s) => s.isExample === 1 && !studentCloudIds.has(String(s.id)));
+      // LA IDENTIDAD MANDA (mge-v18; era el S-6 de la auditoría y la
+      // causa del «236 → 34»): la versión anterior comparaba el ID
+      // NUMÉRICO local contra los docId de la nube — que ya son uid —
+      // y NUNCA casaba: en una bajada completa condenaba a TODOS los
+      // estudiantes con marca de ejemplo (medido en el arnés: 236 de
+      // 236, la tabla entera). Ahora la poda compara la identidad de
+      // verdad (el docId-uid) Y el contenido (la clave natural): un
+      // estudiante cuyo contenido está en la nube jamás se poda, sea
+      // cual sea su generación de identidad local.
+      const studentsMap = mapFor("students");
+      const doomed = DB.tables.students.filter((s) => s.isExample === 1
+        && !studentCloudIds.has(studentsMap.docId(s))
+        && !(studentSeenKeys && studentSeenKeys.has(studentNaturalKey(s))));
       if (doomed.length > 0) {
         const ids = new Set(doomed.map((s) => s.id));
         DB.tables.students = DB.tables.students.filter((s) => !ids.has(s.id));
@@ -3670,9 +3960,17 @@
         q = q.where("grupoKey", "in", myGroups.slice(0, 30));
       }
       try {
-        cloud.unsubs.push(q.onSnapshot((snap) => {
+        cloud.unsubs.push(q.onSnapshot(async (snap) => {
+          // En trozos y con contexto indexado (mge-v18): la foto
+          // inicial de un oyente puede traer la colección entera y su
+          // fusión no debe congelar la pantalla.
           let changed = false;
-          for (const d of snap.docs) if (mergeRemoteDoc(subMap, d.id, d.data())) changed = true;
+          const mergeCtx = makeMergeCtx(subMap);
+          const docList = snap.docs;
+          for (let i = 0; i < docList.length; i++) {
+            if (mergeRemoteDoc(subMap, docList[i].id, docList[i].data(), mergeCtx)) changed = true;
+            if (i > 0 && i % 250 === 0) await new Promise((r) => setTimeout(r, 0));
+          }
           if (changed) notifyUiRefresh();
         }, () => { /* permiso o red: la bajada periódica cubre */ }));
       } catch { /* noop */ }
@@ -5318,9 +5616,21 @@
       return nativeFetch(input, init);
     }
     await dbReady;
-    await cloud.ready;
     let body = {};
     try { body = JSON.parse(init.body ?? "{}"); } catch { body = {}; }
+    // ARRANQUE SIN ESPERA A LA NUBE (mge-v18): cargar el SDK de
+    // Firebase son 3 scripts del CDN con 12 s de límite cada uno más la
+    // persistencia — con la conexión trabada, esperar a `cloud.ready`
+    // antes de CUALQUIER acción sumaba hasta ~39 s a la pantalla de
+    // carga. Las acciones de arranque (la sesión guardada y los datos,
+    // que viven en este equipo) se responden tras una espera acotada:
+    // la nube termina de cargar en segundo plano y entra sola cuando
+    // está lista. El resto de acciones sí espera la nube completa.
+    if (body.action === "sessionInfo" || body.action === "getData" || body.action === "registrationInfo") {
+      await Promise.race([cloud.ready, new Promise((r) => setTimeout(r, 6000))]);
+    } else {
+      await cloud.ready;
+    }
     const action = body.action;
     const args = body.args ?? {};
     const handler = Actions[action];
