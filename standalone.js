@@ -249,7 +249,16 @@
   }
   async function persistDb() {
     if (!DB) return;
-    const raw = JSON.stringify(DB);
+    // LIMPIEZA REANUDABLE (mge-v13): la cola de subida viaja DENTRO de la
+    // foto guardada. Hasta v12 la cola era solo memoria: una recarga a
+    // mitad de una sincronización larga (la limpieza de la nube heredada
+    // del bucle: ~850 operaciones a ~2/s) la borraba entera, y al
+    // rearrancar el trabajo se volvía a derivar desde cero — el contador
+    // «sin subir» SALTABA hacia arriba (en vivo: 729 → recarga → 808).
+    // Con la cola persistida, cada operación completada sale de la foto
+    // en cuanto se guarda y cada pendiente sobrevive a la recarga: el
+    // contador tras recargar es ≤ el de al cerrar, siempre.
+    const raw = JSON.stringify({ ...DB, pending: [...dirty] });
     const ok = await idbSet("db", raw);
     if (!ok) { try { localStorage.setItem(LS_KEY, raw); } catch { /* sin espacio: sigue en memoria */ } }
   }
@@ -265,6 +274,12 @@
     if (!DB || typeof DB !== "object" || !DB.tables) DB = emptyDb();
     for (const t of TABLES) { if (!Array.isArray(DB.tables[t])) DB.tables[t] = []; if (typeof DB.seq[t] !== "number") DB.seq[t] = DB.tables[t].reduce((m, r) => Math.max(m, r.id ?? 0), 0); }
     if (!Array.isArray(DB.tombstones)) DB.tombstones = [];
+    // La cola de subida guardada en la foto vuelve a la memoria: es el
+    // trabajo que quedó pendiente al cerrar/recargar (ver persistDb).
+    if (Array.isArray(DB.pending)) {
+      for (const k of DB.pending) if (typeof k === "string") dirty.add(k);
+    }
+    delete DB.pending;
     // Reparación (corrección P13/P14): una versión anterior fusionaba los
     // documentos de la colección compartida «pagos» sin distinguir el
     // tipo, y una mora podía colarse como fila de pago sin montos
@@ -1274,7 +1289,28 @@
     const failedRows = role === "Administradora"
       ? [...DB.tables.failedLogins].sort((a, b) => b.lastAt - a.lastAt).filter((f) => f.attempts >= 2) : null;
     const staffRows = role === "Administradora" ? [...DB.tables.staffMembers].sort((a, b) => String(a.name).localeCompare(String(b.name))) : null;
-    const enrollRows = DB.tables.teacherEnrollments;
+    // FUENTE ÚNICA DE CONTEOS (regla de la dueña, mge-v13): ningún
+    // contador vinculado a estudiantes sale de una tabla guardada por
+    // separado que pueda desfasarse de la lista — los «conteos por
+    // maestra» (enrollments) se DERIVAN aquí, en vivo, de la MISMA
+    // lista de estudiantes activos que este payload entrega a
+    // Estudiantes, agrupando por la maestra titular de cada grupo
+    // (la misma regla teacherForGroup de la siembra). Antes salían de
+    // la tabla teacherEnrollments, que se sincroniza por su cuenta y
+    // podía decir una cosa mientras la lista decía otra (en vivo:
+    // Inicio «34 inscritos» contra 7 estudiantes en la lista). La
+    // tabla sigue existiendo por compatibilidad, pero ya no alimenta
+    // ningún total.
+    const enrollByKey = new Map();
+    for (const s of activeStudents) {
+      const teacherName = teacherForGroup(s.grade, s.tanda);
+      const key = `${teacherName}|${s.tanda}`;
+      const e = enrollByKey.get(key) ?? { teacherName, tanda: s.tanda, boys: 0, girls: 0 };
+      if (s.sex === "M") e.boys += 1; else e.girls += 1;
+      enrollByKey.set(key, e);
+    }
+    const enrollRows = [...enrollByKey.values()]
+      .sort((a, b) => a.teacherName.localeCompare(b.teacherName, "es") || a.tanda.localeCompare(b.tanda, "es"));
     let matGroups = [...groupMap.values()];
     if (role === "Maestra") {
       const myGroups = new Set();
@@ -2767,7 +2803,7 @@
   let pullWm = {};
   try { pullWm = JSON.parse(localStorage.getItem("mge_pullwm_v1") ?? "{}") ?? {}; } catch { pullWm = {}; }
   function savePullWm() { try { localStorage.setItem("mge_pullwm_v1", JSON.stringify(pullWm)); } catch { /* sin almacenamiento: se baja completo */ } }
-  async function pullCollection(map, myGroups, forceFull = false) {
+  async function pullCollection(map, myGroups, forceFull = false, wantDocs = false) {
     if (cloud.mode !== "cloud" || !cloud.fs) return null;
     let q = cloud.fs.collection(map.col);
     if (map.table === "reminderAcks") {
@@ -2797,16 +2833,21 @@
     const snap = await q.get();
     let changed = false;
     const seen = new Set();
+    // Solo cuando la limpieza lo pide: la foto docId → datos de ESTA
+    // bajada, para derivar el trabajo pendiente contra lo que la nube
+    // YA refleja (limpieza reanudable, mge-v13) sin releer la colección.
+    const docs = wantDocs ? new Map() : null;
     let maxSeen = wm;
     for (const d of snap.docs) {
       seen.add(d.id);
       const data = d.data();
+      if (docs) docs.set(d.id, data);
       if (typeof data?.updatedAt === "number" && data.updatedAt > maxSeen) maxSeen = data.updatedAt;
       if (mergeRemoteDoc(map, d.id, data)) changed = true;
     }
     if (maxSeen > (pullWm[map.table] ?? 0)) { pullWm[map.table] = maxSeen; savePullWm(); }
     if (changed) notifyUiRefresh();
-    return { seen, full: wm === 0 };
+    return { seen, full: wm === 0, docs };
   }
   async function pullAll(role, teacherRec) {
     if (cloud.mode !== "cloud") return;
@@ -3014,6 +3055,11 @@
     let madeProgress = false;
     try {
       for (const key of keys) {
+        // La cola vive en la foto guardada (persistDb): cada clave que
+        // sale queda fuera TAMBIÉN en el disco (el guardado es con
+        // rebote de 120 ms: a lo sumo se repite el trabajo de ese
+        // instante si la app se cierra justo ahí, nunca el conjunto).
+        scheduleSave();
         if (key === "settings:general") {
           // B6: la configuración del año escolar viaja en su PROPIO
           // documento (ajustes/anoEscolar): es el ÚNICO ajuste que la
@@ -3147,6 +3193,7 @@
       }
     } finally {
       cloud.pushing = false;
+      scheduleSave();
       if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); }
       else {
         const hasNew = [...dirty].some((k) => !keys.includes(k));
@@ -3445,42 +3492,92 @@
       // se sube bajo su docId-uid. Desde ahí, ningún equipo puede pisar
       // el documento de otro por compartir número.
       try {
+        // LIMPIEZA REANUDABLE (mge-v13): hasta v12, el progreso de la
+        // limpieza solo se marcaba al FINAL (la bandera se ponía tras
+        // vaciar la cola entera) y cada paso derivaba su trabajo SOLO
+        // de la tabla local: una recarga a mitad reconstruía el
+        // conjunto completo de operaciones (en vivo: 729 → recarga →
+        // 808) y las subidas ya hechas se repetían. Ahora:
+        //   · la cola de subida PERSISTE en la foto guardada (ver
+        //     persistDb/initDb): lo completado no resucita y lo
+        //     pendiente no se pierde;
+        //   · cada paso deriva su trabajo contra una FOTO DE LA NUBE:
+        //     solo se encola lo que la nube aún no refleja (documento
+        //     legado vivo, documento-uid ausente o más viejo);
+        //   · la bandera de cada paso se guarda al terminar su
+        //     DERIVACIÓN, no su drenaje: el trabajo vive en la cola
+        //     persistida y se completa aunque la app se cierre.
+        // Si una foto no se pudo bajar (sin red), ese paso NO se marca
+        // y se reintenta en la próxima entrada: re-derivarlo es seguro
+        // porque la derivación es contra el estado, no contra la hora.
+        const pushTombstoneOnce = (table, id, docId) => {
+          if (!DB.tombstones.some((t) => t.table === table && t.docId === docId)) {
+            DB.tombstones.push({ table, id, docId, uid: null, updatedAt: nowMs() });
+          }
+        };
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
           && !localStorage.getItem("mge_uid_migrated_v1")) {
           // ANTES de asignar identidades nuevas: bajada COMPLETA (sin
-          // marca de agua) de las colecciones con uid. Si otro equipo ya
-          // migró estos registros, sus documentos-uid se adoptan en la
-          // fusión y aquí ya no queda nada que migrar; asignar un uid
-          // nuevo sin mirar era la DOBLE identidad (el mismo registro
-          // con un uid por equipo, duplicándose en cada cruce).
+          // marca de agua) de las colecciones con uid, quedándose con
+          // la foto. Si otro equipo ya migró estos registros, sus
+          // documentos-uid se adoptan en la fusión y aquí ya no queda
+          // nada que migrar; asignar un uid nuevo sin mirar era la
+          // DOBLE identidad (el mismo registro con un uid por equipo,
+          // duplicándose en cada cruce).
+          const snaps = new Map();
+          let snapsOk = true;
           for (const map of CLOUD_MAP) {
             if (!UID_TABLES.has(map.table)) continue;
-            await pullCollection(map, null, true).catch(() => {});
+            const res = await pullCollection(map, null, true, true).catch(() => null);
+            if (res?.docs) snaps.set(map.table, res.docs);
+            else snapsOk = false;
           }
           let migrated = 0;
           for (const map of CLOUD_MAP) {
             if (!UID_TABLES.has(map.table)) continue;
+            const snap = snaps.get(map.table);
             for (const row of DB.tables[map.table]) {
-              if (row.uid) continue;
               const legacyDocId = map.table === "payments" ? `p${row.id}`
                 : map.table === "moraPayments" ? `m${row.id}`
                 : map.table === "paymentApplications" ? `a${row.id}`
                 : String(row.id);
-              row.uid = crypto.randomUUID();
-              // El cambio de identidad ES un cambio: lleva marca NUEVA.
-              // Con la marca vieja, el documento migrado quedaba por
-              // debajo de la marca de agua de los demás equipos y su
-              // bajada incremental no lo veía JAMÁS — el registro solo
-              // existía como tumba del alias y el otro equipo lo perdía.
-              row.updatedAt = nowMs();
-              DB.tombstones.push({ table: map.table, id: row.id, docId: legacyDocId, uid: null, updatedAt: nowMs() });
-              dirty.add(`del:${map.table}:${row.id}`);
-              markDirty(map.table, row.id);
-              migrated += 1;
+              if (!row.uid) {
+                row.uid = crypto.randomUUID();
+                // El cambio de identidad ES un cambio: lleva marca NUEVA.
+                // Con la marca vieja, el documento migrado quedaba por
+                // debajo de la marca de agua de los demás equipos y su
+                // bajada incremental no lo veía JAMÁS — el registro solo
+                // existía como tumba del alias y el otro equipo lo perdía.
+                row.updatedAt = nowMs();
+                pushTombstoneOnce(map.table, row.id, legacyDocId);
+                dirty.add(`del:${map.table}:${row.id}`);
+                markDirty(map.table, row.id);
+                migrated += 1;
+                continue;
+              }
+              // La fila YA tiene uid (la migró este equipo antes de una
+              // recarga, o la adoptó de otro): solo falta lo que la
+              // nube aún no refleja — condenar el legado si sigue vivo
+              // y (re)subir el documento-uid si falta o va más viejo.
+              // Lo que la nube ya tiene NO se re-encola: ese era el
+              // trabajo que la recarga reconstruía desde cero.
+              if (snap && legacyDocId !== map.docId(row)) {
+                const legacy = snap.get(legacyDocId);
+                if (legacy && !legacy._deleted) {
+                  pushTombstoneOnce(map.table, row.id, legacyDocId);
+                  dirty.add(`del:${map.table}:${row.id}`);
+                }
+                const uidDoc = snap.get(map.docId(row));
+                if (!uidDoc || uidDoc._deleted || (uidDoc.updatedAt ?? 0) < (row.updatedAt ?? 0)) {
+                  markDirty(map.table, row.id);
+                }
+              }
             }
           }
-          if (migrated > 0) { scheduleSave(); await pushDirty(); }
-          localStorage.setItem("mge_uid_migrated_v1", "1");
+          if (migrated > 0) scheduleSave();
+          // La bandera certifica la DERIVACIÓN (qué falta ya está en la
+          // cola persistida), no el drenaje: se guarda ahora.
+          if (snapsOk) localStorage.setItem("mge_uid_migrated_v1", "1");
         }
         // Paso de las tablas HIJAS (una vez por equipo): sus documentos
         // se nombraban con el número LOCAL del estudiante; ahora se
@@ -3488,30 +3585,79 @@
         // fila cuyo estudiante ya tiene uid y la fila se republica bajo
         // su docId nuevo — sin esto, la nube guardaba dos copias de
         // cada asistencia/nota/material (una por numeración) para
-        // siempre.
+        // siempre. La derivación es contra la FOTO de cada colección:
+        // el legado ya condenado y el documento-uid ya publicado no
+        // se re-encolan tras una recarga (el fallo de v12: este paso
+        // miraba solo la tabla local y lo re-derivaba TODO).
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
           && !localStorage.getItem("mge_child_migrated_v1")) {
           const legacyChildDocId = (table, row) => table === "attendance" ? `${row.studentId}__${row.date}`
             : table === "monthStatus" ? `${row.studentId}__${row.year}__${row.month}`
             : table === "grades" ? `${row.studentId}__${row.subject}__${row.period}`
             : `${row.studentId}`;
+          const childSnaps = new Map();
+          let childSnapsOk = true;
+          for (const map of CLOUD_MAP) {
+            if (!["attendance", "monthStatus", "grades", "studentMaterials"].includes(map.table)) continue;
+            try {
+              const snap = await cloud.fs.collection(map.col).get();
+              const m = new Map();
+              for (const d of snap.docs) m.set(d.id, d.data());
+              childSnaps.set(map.table, m);
+            } catch { childSnapsOk = false; /* sin red: esta tabla se deriva en la próxima entrada */ }
+          }
           let childMoved = 0;
           for (const map of CLOUD_MAP) {
             if (!["attendance", "monthStatus", "grades", "studentMaterials"].includes(map.table)) continue;
+            const snap = childSnaps.get(map.table);
+            if (!snap) continue;
             for (const row of DB.tables[map.table]) {
               if (!studentUidOf(row.studentId)) continue;
               const legacyDocId = legacyChildDocId(map.table, row);
-              if (legacyDocId === map.docId(row)) continue;
+              const newDocId = map.docId(row);
+              if (legacyDocId === newDocId) continue;
               const tombId = map.table === "studentMaterials" ? row.studentId : row.id;
-              DB.tombstones.push({ table: map.table, id: tombId, docId: legacyDocId, uid: null, updatedAt: nowMs() });
-              dirty.add(`del:${map.table}:${tombId}`);
-              markDirty(map.table, map.table === "studentMaterials" ? row.studentId : row.id);
-              childMoved += 1;
+              const legacy = snap.get(legacyDocId);
+              if (legacy && !legacy._deleted) {
+                pushTombstoneOnce(map.table, tombId, legacyDocId);
+                dirty.add(`del:${map.table}:${tombId}`);
+                childMoved += 1;
+              }
+              const uidDoc = snap.get(newDocId);
+              if (!uidDoc || uidDoc._deleted || (uidDoc.updatedAt ?? 0) < (row.updatedAt ?? 0)) {
+                markDirty(map.table, map.table === "studentMaterials" ? row.studentId : row.id);
+                childMoved += 1;
+              }
             }
           }
-          if (childMoved > 0) { scheduleSave(); await pushDirty(); }
-          localStorage.setItem("mge_child_migrated_v1", "1");
+          if (childMoved > 0) scheduleSave();
+          if (childSnapsOk) localStorage.setItem("mge_child_migrated_v1", "1");
         }
+        // DEDUPLICACIÓN DE BLOQUES DE HORARIO (una vez por equipo): el
+        // bucle viejo dejó bloques IDÉNTICOS repetidos bajo dos
+        // identidades (mismo grupo, día, hora, asignatura y maestra:
+        // indistinguibles en cualquier vista y un conflicto falso por
+        // pareja). Se conserva el más reciente de cada contenido y los
+        // demás se borran con su tumba, como cualquier borrado: la
+        // nube y los demás equipos convergen al mismo conjunto.
+        if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
+          && !localStorage.getItem("mge_sched_dedup_v1")) {
+          const blockKey = (e) => [e.grade, e.section, e.tanda, e.weekday, e.startMin, e.endMin, e.subject, e.teacherName ?? "", e.room ?? "", e.unavailable === 1 ? 1 : 0].join("|");
+          const keeper = new Map();
+          for (const e of DB.tables.scheduleEntries) {
+            const k = blockKey(e);
+            const cur = keeper.get(k);
+            if (!cur || (e.updatedAt ?? 0) > (cur.updatedAt ?? 0)
+              || ((e.updatedAt ?? 0) === (cur.updatedAt ?? 0) && !!e.uid && !cur.uid)) keeper.set(k, e);
+          }
+          let deduped = 0;
+          for (const e of [...DB.tables.scheduleEntries]) {
+            if (keeper.get(blockKey(e)) !== e) { deleteRow("scheduleEntries", e.id); deduped += 1; }
+          }
+          if (deduped > 0) scheduleSave();
+          localStorage.setItem("mge_sched_dedup_v1", "1");
+        }
+        void pushDirty();
       } catch { /* la migración se reintenta en la próxima entrada */ }
       // P22: AUTOCURACIÓN del marcador de fundación. El marcador
       // ajustes/fundacion solo se escribía al crear la fundadora y con el
