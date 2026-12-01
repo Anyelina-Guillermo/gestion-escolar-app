@@ -1568,6 +1568,27 @@
     for (const g of parseArr(t.grades)) for (const td of parseArr(t.tandas)) set.add(`${g}|${td}`);
     return set;
   }
+  // Orden oficial de grados (P10) para MOSTRAR la ficha de una maestra
+  // (mge-v24, espejo del servidor): grados y grupos salen siempre
+  // Pre-Kínder, Kínder, Pre-Primero, 1.º…5.º (Matutina antes que
+  // Vespertina), nunca en el orden en que quedaron guardados.
+  const GRADE_ORDER_OFFICIAL = ["Pre-Kínder", "Kínder", "Pre-Primero", "1.º", "2.º", "3.º", "4.º", "5.º"];
+  function gradeRankOfficial(grade) {
+    const i = GRADE_ORDER_OFFICIAL.indexOf(grade);
+    return i < 0 ? GRADE_ORDER_OFFICIAL.length : i;
+  }
+  function sortGradesOfficial(grades) {
+    return [...grades].sort((a, b) => gradeRankOfficial(a) - gradeRankOfficial(b) || a.localeCompare(b, "es"));
+  }
+  function sortGroupsOfficial(groups) {
+    return [...groups].sort((a, b) => {
+      const [ga, ta] = a.split("|");
+      const [gb, tb] = b.split("|");
+      return gradeRankOfficial(ga ?? "") - gradeRankOfficial(gb ?? "")
+        || (ta === tb ? 0 : ta === "Matutina" ? -1 : 1)
+        || (ga ?? "").localeCompare(gb ?? "", "es");
+    });
+  }
   function teacherRecordForUser(userId) {
     return DB.tables.teachers.find((t) => t.userId === userId) ?? null;
   }
@@ -1600,22 +1621,26 @@
     return deriveTeacher(teachers, e.grade, e.tanda, e.section) ?? e.teacherName;
   }
   function studentIdsForTeacher(t) {
-    const groups = teacherGroups(t);
-    if (t.kind === "especial") {
-      // mge-v20 (espejo de studentsOfTeacher): la especial alcanza a
-      // los estudiantes del cruce grados×tandas de su ficha AUNQUE no
-      // tenga bloques en el horario; los bloques que sí imparte se
-      // suman como siempre.
-      for (const g of parseArr(t.grades)) for (const td of parseArr(t.tandas)) groups.add(`${g}|${td}`);
-      const teachers = DB.tables.teachers;
-      for (const e of DB.tables.scheduleEntries) {
-        if (deriveEntryTeacher(teachers, e) === t.name) groups.add(`${e.grade}|${e.tanda}`);
-      }
-    }
-    const sections = new Set(parseArr(t.sections));
-    return DB.tables.students
-      .filter((s) => s.status === "activo" && groups.has(`${s.grade}|${s.tanda}`) && (sections.size === 0 || sections.has(s.section)))
-      .map((s) => s.id);
+    // mge-v24 — FUENTE ÚNICA DE CONTEO Y ALCANCE (espejo del servidor):
+    // la derivación por ficha (studentsOfTeacher). Antes esta función
+    // contaba por GRUPOS de la ficha y, para la especial, sumaba los
+    // grupos que salían de los bloques del horario: con dos fichas
+    // cubriendo el mismo grupo (las gemelas «Profe X» / nombre
+    // completo), AMBAS recibían a todos los estudiantes del grupo —
+    // Roles y el espejo decían 11 donde Maestros decía 5. Desde v24 el
+    // alcance y el conteo salen de la MISMA derivación: la de aula, los
+    // estudiantes cuya maestra derivada es ella; la especial, el cruce
+    // grados×tandas×secciones de SU ficha (A12: las asignaciones viven
+    // en Maestros, no en el horario).
+    const teachers = DB.tables.teachers;
+    const withNames = DB.tables.students.map((s) => ({
+      ...s,
+      teacherName: deriveTeacher(teachers, s.grade, s.tanda, s.section),
+    }));
+    return studentsOfTeacher(
+      { name: t.name, kind: t.kind, grades: parseArr(t.grades), tandas: parseArr(t.tandas), sections: parseArr(t.sections) },
+      withNames,
+    ).map((s) => s.id);
   }
   function ownStudentIds(userId) {
     const t = teacherRecordForUser(userId);
@@ -1862,10 +1887,20 @@
       }
       role = args.viewAsRole;
       if (args.viewAsUserId) effUserId = args.viewAsUserId;
-      if (args.viewAsTeacherId) {
-        previewTeacher = findRow("teachers", args.viewAsTeacherId);
-        if (previewTeacher?.userId) effUserId = previewTeacher.userId;
+      // mge-v24: el espejo se resuelve por la identidad EXACTA de la
+      // ficha elegida — su uid, que es universal. El id numérico es
+      // solo local (cada equipo numera por su cuenta y dos filas
+      // pueden compartirlo en una base enferma): resolver por id
+      // activó una vez el espejo de OTRA maestra (Paola → Jennifer).
+      // El id solo se usa si no llegó uid y es inequívoco (una sola
+      // fila con ese número); si es ambiguo, no se adivina a nadie.
+      if (args.viewAsTeacherUid) {
+        previewTeacher = DB.tables.teachers.find((t) => t.uid === args.viewAsTeacherUid) ?? null;
+      } else if (args.viewAsTeacherId) {
+        const matches = DB.tables.teachers.filter((t) => t.id === args.viewAsTeacherId);
+        previewTeacher = matches.length === 1 ? matches[0] : null;
       }
+      if (previewTeacher?.userId) effUserId = previewTeacher.userId;
     }
     const settingsMap = getSettingsMap();
     const cuota = Number(settingsMap["cuota"] ?? "3000") || 3000;
@@ -1887,7 +1922,9 @@
     const isReType = (t) => t === "Reinscrito" || t === "Promovido";
     const continuing = activeStudents.filter((s) => isReType(s.type)).length;
     const gone = allStudents.filter((s) => s.status !== "activo").length;
-    const retencionPct = continuing + gone > 0 ? Math.round((continuing / (continuing + gone)) * 1000) / 10 : 100;
+    // mge-v24: sin base (nadie continúa ni salió aún) NO hay retención
+    // que calcular: null → la pantalla muestra «—» (espejo del servidor).
+    const retencionPct = continuing + gone > 0 ? Math.round((continuing / (continuing + gone)) * 1000) / 10 : null;
     const groupMap = new Map();
     for (const s of activeStudents) {
       const key = `${s.grade}|${s.section}|${s.tanda}`;
@@ -2117,25 +2154,33 @@
     const visibleIds = new Set(studentsOut.map((s) => s.id));
     const teacherOut = teacherRows.map((t) => {
       const groups = teacherGroups(t);
-      const count = activeStudents.filter(
-        (s) => groups.has(`${s.grade}|${s.tanda}`) && (parseArr(t.sections).length === 0 || parseArr(t.sections).includes(s.section)),
+      // mge-v24 — CONTEO ÚNICO (espejo del servidor): studentsOfTeacher
+      // para TODAS, también las de aula. Antes la de aula contaba por
+      // GRUPOS de la ficha: con fichas gemelas cubriendo el mismo
+      // grupo, cada una se atribuía a todos sus estudiantes y Roles
+      // decía 11/8/5/6 donde Maestros decía 5/0/0/0. Ahora la cifra de
+      // Roles, la de Maestros y la del espejo salen de la misma pura.
+      const count = studentsOfTeacher(
+        { name: t.name, kind: t.kind, grades: parseArr(t.grades), tandas: parseArr(t.tandas), sections: parseArr(t.sections) },
+        activeStudents.map((s) => ({ ...s, teacherName: deriveTeacher(teacherRows, s.grade, s.tanda, s.section) })),
       ).length;
-      // mge-v20: la especial también lleva SU conteo — el de la pura
-      // studentsOfTeacher (cruce grados×tandas de su ficha), no cero.
-      const specialCount = t.kind === "especial"
-        ? studentsOfTeacher(
-            { name: t.name, kind: t.kind, grades: parseArr(t.grades), tandas: parseArr(t.tandas), sections: parseArr(t.sections) },
-            activeStudents,
-          ).length
-        : 0;
       return {
-        id: t.id, name: t.name, kind: t.kind, subjects: parseArr(t.subjects), grades: parseArr(t.grades),
-        tandas: parseArr(t.tandas), sections: parseArr(t.sections), groups: [...groups], room: t.room ?? null,
-        userId: t.userId ?? null, isExample: t.isExample === 1, studentCount: t.kind === "aula" ? count : specialCount,
+        id: t.id, name: t.name, kind: t.kind,
+        // mge-v24: identidad universal de la ficha — «Ver como» se
+        // activa por ella, nunca por el id numérico local.
+        uid: t.uid ?? null,
+        subjects: parseArr(t.subjects),
+        // mge-v24: grados y grupos siempre en el orden oficial (P10).
+        grades: sortGradesOfficial(parseArr(t.grades)),
+        tandas: parseArr(t.tandas), sections: parseArr(t.sections), groups: sortGroupsOfficial([...groups]), room: t.room ?? null,
+        userId: t.userId ?? null, isExample: t.isExample === 1, studentCount: count,
       };
     });
     const visibleTeachers = role === "Maestra"
-      ? teacherOut.filter((t) => (previewTeacher ? t.id === previewTeacher.id : t.userId === effUserId))
+      // mge-v24: la ficha previsualizada se reconoce por su UID, no
+      // por el id local: con dos filas compartiendo número local, el
+      // espejo muestra SOLO a la elegida (antes se colaban ambas).
+      ? teacherOut.filter((t) => (previewTeacher ? (previewTeacher.uid ? t.uid === previewTeacher.uid : t.id === previewTeacher.id) : t.userId === effUserId))
       : teacherOut;
     const canCobros = role === "Administradora" || role === "Directora";
     const canAttendance = role !== "Coordinadora";
@@ -2223,7 +2268,7 @@
     let matGroups = [...groupMap.values()];
     if (role === "Maestra") {
       const myGroups = new Set();
-      const myTeacher = teacherRows.find((t) => (previewTeacher ? t.id === previewTeacher.id : t.userId === effUserId));
+      const myTeacher = teacherRows.find((t) => (previewTeacher ? (previewTeacher.uid ? t.uid === previewTeacher.uid : t.id === previewTeacher.id) : t.userId === effUserId));
       if (myTeacher) for (const g of teacherGroups(myTeacher)) myGroups.add(g);
       matGroups = matGroups.filter((g) => myGroups.has(`${g.grade}|${g.tanda}`));
     }
@@ -4759,6 +4804,117 @@
     if (fused > 0) noteShield("fusedStudentTwins", `${fused} gemelo(s) de estudiantes fundidos en la entrada`);
     return fused;
   }
+  // ── PASADA CORRECTIVA DE GEMELOS DE ACTIVIDADES (mge-v24) ──────
+  // Las actividades del Calendario tampoco tenían identidad por
+  // contenido: cada equipo que sembraba (o restauraba) los ejemplos
+  // creaba las mismas 5 actividades con uid aleatorio distinto, y al
+  // sincronizar convivían DOS veces en Mes, Lista, Inicio y los
+  // recordatorios (auditoría 2026-12-01: 12 filas, 7 únicas). Esta
+  // pasada, hermana de fuseStudentTwins, agrupa por uid compartido y
+  // por identidad de contenido (título + fecha + hora + categoría) y
+  // funde cada grupo en UNA actividad: manda la más reciente, los
+  // «entendidos» (P3) de las copias se re-apuntan a la conservada y
+  // las copias se retiran (empalme solo local si comparten el uid —
+  // el mismo documento de la nube —; tumba si su uid es otro).
+  // También retira la actividad ESPURIA titulada exactamente
+  // «Próximos» sin categoría válida: ninguna vía del código puede
+  // crearla (las únicas llamadas a saveEvent toman el título del
+  // formulario o de una actividad existente; el literal «Próximos»
+  // no existe en cliente, servidor, motor ni semilla — es un dato
+  // ajeno que entró en la base enferma), así que se trata por su
+  // patrón y no renace: crearla a mano exigiría escribir ese título
+  // con una categoría inválida, algo que el formulario no permite.
+  // Guarda de elegibilidad = la de v23: solo filas con id local
+  // válido y único. Idempotente; corre en cada entrada de la
+  // Administradora hasta quedar en cero.
+  function eventContentKey(e) {
+    return [
+      String(e.title ?? "").trim().replace(/\s+/g, " "),
+      String(e.date ?? ""),
+      String(e.time ?? ""),
+      String(e.category ?? "").trim(),
+    ].join("|");
+  }
+  function fuseEventTwins() {
+    if (!DB) return 0;
+    const all = DB.tables.calendarEvents;
+    const idCount = new Map();
+    for (const r of all) {
+      if (Number.isInteger(r.id) && r.id > 0) idCount.set(r.id, (idCount.get(r.id) ?? 0) + 1);
+    }
+    const rows = all.filter((r) => Number.isInteger(r.id) && r.id > 0 && idCount.get(r.id) === 1);
+    let removed = 0;
+    // (b) La espuria «Próximos» sin categoría válida se retira tal cual.
+    const validCats = new Set([...BASE_CATS, ...DB.tables.calendarCategories.map((c) => c.name)]);
+    for (const r of [...rows]) {
+      if (String(r.title ?? "").trim() === "Próximos" && !validCats.has(String(r.category ?? "").trim())) {
+        deleteRow("calendarEvents", r.id);
+        removed += 1;
+      }
+    }
+    const alive = rows.filter((r) => DB.tables.calendarEvents.includes(r));
+    if (alive.length >= 2) {
+      // Unión de conjuntos sobre la POSICIÓN de la fila (como en
+      // fuseStudentTwins): mismo uid o misma clave de contenido =
+      // la misma actividad.
+      const parent = new Map(alive.map((r, i) => [i, i]));
+      const find = (x) => {
+        let root = x;
+        while (parent.get(root) !== root) root = parent.get(root);
+        let cur = x;
+        while (parent.get(cur) !== root) { const nxt = parent.get(cur); parent.set(cur, root); cur = nxt; }
+        return root;
+      };
+      const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+      const byKey = new Map();
+      const byUid = new Map();
+      alive.forEach((r, i) => {
+        const k = eventContentKey(r);
+        if (byKey.has(k)) union(byKey.get(k), i); else byKey.set(k, i);
+        if (r.uid) { if (byUid.has(r.uid)) union(byUid.get(r.uid), i); else byUid.set(r.uid, i); }
+      });
+      const groups = new Map();
+      alive.forEach((r, i) => {
+        const root = find(i);
+        const arr = groups.get(root);
+        if (arr) arr.push(r); else groups.set(root, [r]);
+      });
+      for (const group of [...groups.values()].filter((g) => g.length > 1)) {
+        // Conservada: la tocada más recientemente; desempate, id menor.
+        const sorted = [...group].sort((a, b) => ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || (a.id - b.id));
+        const keeper = sorted[0];
+        // Enriquecer antes de colapsar: si a la conservada le falta la
+        // hora y una copia la trae (grupo por uid con campos cruzados).
+        if (keeper.time == null) {
+          const src = sorted.find((e) => e !== keeper && e.time != null);
+          if (src) updateRow("calendarEvents", keeper.id, { time: src.time });
+        }
+        for (const loser of sorted.slice(1)) {
+          // Los «entendidos» de la copia pasan a la conservada (si la
+          // misma persona ya entendió la conservada, el duplicado se
+          // retira: un entendido por persona y actividad).
+          for (const ack of [...DB.tables.reminderAcks]) {
+            if (ack.eventId !== loser.id) continue;
+            const dupe = DB.tables.reminderAcks.some((a) => a !== ack && a.username === ack.username && a.eventId === keeper.id);
+            if (dupe) deleteRow("reminderAcks", ack.id);
+            else updateRow("reminderAcks", ack.id, { eventId: keeper.id });
+          }
+          const sameUid = loser.uid != null && keeper.uid != null && loser.uid === keeper.uid;
+          if (sameUid) {
+            // Mismo documento en la nube: empalme solo local, sin tumba.
+            const i = DB.tables.calendarEvents.indexOf(loser);
+            if (i !== -1) DB.tables.calendarEvents.splice(i, 1);
+          } else {
+            deleteRow("calendarEvents", loser.id);
+          }
+          removed += 1;
+        }
+        markDirty("calendarEvents", keeper.id);
+      }
+    }
+    if (removed > 0) noteShield("fusedEventTwins", `${removed} actividad(es) duplicada(s)/espuria(s) retiradas en la entrada`);
+    return removed;
+  }
   function sweepOrphanChildren() {
     if (!DB) return 0;
     const ids = new Set(DB.tables.students.map((s) => s.id));
@@ -5988,6 +6144,18 @@
         if (role === "Administradora") {
           const fused = fuseStudentTwins();
           if (fused > 0) { scheduleSave(); void pushDirty(); }
+        }
+      } catch { /* la pasada se reintenta en la próxima entrada */ }
+      // PASADA CORRECTIVA DE GEMELOS DE ACTIVIDADES (mge-v24): las
+      // actividades sembradas/restauradas en dos equipos convivían
+      // duplicadas en el Calendario y los recordatorios; se funden
+      // aquí, en cada entrada de la Administradora, hasta quedar en
+      // cero (y la espuria «Próximos» se retira). Sin duplicados es
+      // un no-op barato sobre la tabla local.
+      try {
+        if (role === "Administradora") {
+          const fusedEv = fuseEventTwins();
+          if (fusedEv > 0) { scheduleSave(); void pushDirty(); }
         }
       } catch { /* la pasada se reintenta en la próxima entrada */ }
       // LIMPIEZA DE HUÉRFANOS (mge-v21): tras la bajada completa y la
