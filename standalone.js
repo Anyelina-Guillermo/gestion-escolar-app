@@ -170,6 +170,245 @@
       return s.teacherName === t.name;
     });
   }
+  // ── ORGANIZACIÓN AUTOMÁTICA DEL HORARIO (mge-v21) ──────────────
+  // Espejo EXACTO de las puras de lib.ts/servidor: los bloques de
+  // clase se generan desde las asignaciones de Maestros (fuente
+  // única A12) en los periodos libres de la jornada guardada, sin
+  // choques y sin tocar lo ya colocado a mano.
+  function scheduleDistribution(grade) {
+    if (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(grade)) {
+      return [
+        ["Lengua Española", 5], ["Matemática", 5], ["Ciencias Sociales", 3],
+        ["Ciencias Naturales", 3], ["Educación Artística", 3],
+        ["Educación Física", 3], ["Formación Humana", 2], ["Inglés", 1],
+      ];
+    }
+    if (grade === "1.º" || grade === "2.º" || grade === "3.º") {
+      return [
+        ["Lengua Española", 6], ["Matemática", 6], ["Ciencias Sociales", 3],
+        ["Ciencias Naturales", 3], ["Educación Artística", 2],
+        ["Educación Física", 2], ["Formación Humana", 1], ["Inglés", 2],
+      ];
+    }
+    return [
+      ["Lengua Española", 5], ["Matemática", 5], ["Ciencias Sociales", 3],
+      ["Ciencias Naturales", 3], ["Educación Artística", 2],
+      ["Educación Física", 2], ["Formación Humana", 1], ["Inglés", 4],
+    ];
+  }
+  function freeSlotsFor(jornada, tanda, level) {
+    const winStart = tanda === "Vespertina" ? 840 : 465;
+    const winEnd = tanda === "Matutina" ? 720 : 1050;
+    const fixed = fixedBlocksFor(jornada, tanda, level).filter((b) => b.end > b.start);
+    const intervals = [];
+    let cur = winStart;
+    for (const b of fixed) {
+      const s = Math.max(b.start, winStart);
+      const e = Math.min(b.end, winEnd);
+      if (e <= winStart || s >= winEnd) continue;
+      if (s > cur) intervals.push([cur, s]);
+      cur = Math.max(cur, e);
+    }
+    if (cur < winEnd) intervals.push([cur, winEnd]);
+    const slots = [];
+    for (const [a, b] of intervals) {
+      let s = a;
+      while (b - s >= 45) { slots.push([s, s + 45]); s += 45; }
+      const rem = b - s;
+      if (rem >= 20) slots.push([s, b]);
+      else if (rem > 0) {
+        const last = slots[slots.length - 1];
+        if (last && last[1] === s) last[1] = b;
+        else slots.push([s, b]);
+      }
+    }
+    return slots;
+  }
+  function planScheduleGeneration(input) {
+    const teachers = input.teachers;
+    // La jornada puede llegar cruda (settings sin parsear o null): se
+    // normaliza con la misma regla de la app — sin nada válido, la de
+    // siempre del colegio.
+    const jornada = parseJornada(input.jornada);
+    const levelOf = (grade) => (["Pre-Kínder", "Kínder", "Pre-Primero"].includes(grade) ? "Inicial" : "Primaria");
+    const gradeRank = (grade) => {
+      const order = ["Pre-Kínder", "Kínder", "Pre-Primero", "1.º", "2.º", "3.º", "4.º", "5.º"];
+      const i = order.indexOf(grade);
+      return i < 0 ? order.length : i;
+    };
+    const overlaps = (a, b) => a.startMin < b.endMin && b.startMin < a.endMin;
+    const groupsOf = (t) => {
+      if (t.groups.length > 0) return new Set(t.groups);
+      const set = new Set();
+      for (const g of t.grades) for (const td of t.tandas) set.add(`${g}|${td}`);
+      return set;
+    };
+    const covers = (t, g) => {
+      if (!(t.sections.length === 0 || t.sections.includes(g.section))) return false;
+      return groupsOf(t).has(`${g.grade}|${g.tanda}`)
+        || (t.grades.includes(g.grade) && t.tandas.includes(g.tanda));
+    };
+    const candidates = (g, subject) => {
+      const list = teachers.filter((t) => covers(t, g) && t.subjects.includes(subject));
+      return [...list.filter((t) => t.kind === "aula"), ...list.filter((t) => t.kind !== "aula")];
+    };
+    const busyT = new Map();
+    const busyG = new Map();
+    const gKey = (g) => `${g.grade}|${g.section}|${g.tanda}`;
+    const pushBusy = (map, key, e) => {
+      const arr = map.get(key) ?? [];
+      arr.push(e);
+      map.set(key, arr);
+    };
+    for (const e of input.existing) {
+      if (e.unavailable) continue;
+      pushBusy(busyT, e.teacherName, e);
+      pushBusy(busyG, gKey(e), e);
+    }
+    const isFree = (map, key, day, s, en) =>
+      !(map.get(key) ?? []).some((x) => x.weekday === day && overlaps(x, { startMin: s, endMin: en }));
+    const notes = [];
+    const created = [];
+    const groups = [...input.groups].sort((a, b) =>
+      gradeRank(a.grade) - gradeRank(b.grade)
+      || (a.tanda === b.tanda ? 0 : a.tanda === "Matutina" ? -1 : 1)
+      || a.section.localeCompare(b.section, "es"));
+    for (const g of groups) {
+      const key = gKey(g);
+      const slots = freeSlotsFor(jornada, g.tanda, levelOf(g.grade));
+      const positions = [];
+      for (let day = 1; day <= 5; day++) for (const [s, e] of slots) positions.push({ day, s, e });
+      const have = new Map();
+      for (const e of input.existing) {
+        if (e.unavailable || gKey(e) !== key) continue;
+        have.set(e.subject, (have.get(e.subject) ?? 0) + 1);
+      }
+      const need = new Map();
+      const dist = scheduleDistribution(g.grade);
+      for (const [subj, n] of dist) {
+        const left = n - (have.get(subj) ?? 0);
+        if (left <= 0) continue;
+        if (candidates(g, subj).length === 0) {
+          notes.push(`«${subj}» (${g.grade} ${g.tanda}) no se colocó: ninguna maestra la tiene asignada en Maestros para ese grupo.`);
+          continue;
+        }
+        need.set(subj, left);
+      }
+      const distSubjects = new Set(dist.map(([s]) => s));
+      const extras = [];
+      for (const t of teachers) {
+        if (!covers(t, g)) continue;
+        for (const subj of t.subjects) {
+          if (distSubjects.has(subj) || extras.includes(subj) || (have.get(subj) ?? 0) > 0) continue;
+          extras.push(subj);
+        }
+      }
+      for (const subj of extras) {
+        const mine = candidates(g, subj);
+        if (mine.length === 0) continue;
+        const t0 = mine[0];
+        let donor = null;
+        let donorNeed = 1;
+        for (const [s2, n2] of need) {
+          if (n2 > donorNeed && t0.subjects.includes(s2) && candidates(g, s2).includes(t0)) {
+            donor = s2; donorNeed = n2;
+          }
+        }
+        if (donor) {
+          need.set(donor, donorNeed - 1);
+          need.set(subj, 1);
+        } else {
+          notes.push(`«${subj}» (${g.grade} ${g.tanda}) no se colocó: la semana de ese grupo ya está llena con su distribución.`);
+        }
+      }
+      if (need.size === 0) continue;
+      const freePos = positions.filter((p) => isFree(busyG, key, p.day, p.s, p.e));
+      const order = [...dist.map(([s]) => s), ...extras];
+      const leftMap = new Map(need);
+      const seq = [];
+      let progressed = true;
+      while (seq.length < freePos.length && progressed) {
+        progressed = false;
+        for (const subj of order) {
+          const l = leftMap.get(subj) ?? 0;
+          if (l > 0 && seq.length < freePos.length) {
+            seq.push(subj);
+            leftMap.set(subj, l - 1);
+            progressed = true;
+          }
+        }
+      }
+      for (const [subj, l] of leftMap) {
+        if (l > 0) {
+          notes.push(`«${subj}» (${g.grade} ${g.tanda}): ${l} periodo(s) no cupieron en los huecos libres de la jornada de ese grupo.`);
+        }
+      }
+      const seqArr = [...seq];
+      const deferred = [];
+      const freeTeacherAt = (subj, day, s, e) =>
+        candidates(g, subj).find((t) => isFree(busyT, t.name, day, s, e)) ?? null;
+      const placeAt = (idx, subj, t) => {
+        const p = freePos[idx];
+        const entry = {
+          grade: g.grade, section: g.section, tanda: g.tanda, weekday: p.day,
+          startMin: p.s, endMin: p.e, subject: subj, teacherName: t.name,
+          room: t.room ?? null, unavailable: false,
+        };
+        created.push(entry);
+        pushBusy(busyT, t.name, entry);
+        pushBusy(busyG, key, entry);
+      };
+      for (let i = 0; i < seqArr.length; i++) {
+        const subj = seqArr[i];
+        const p = freePos[i];
+        const direct = freeTeacherAt(subj, p.day, p.s, p.e);
+        if (direct) { placeAt(i, subj, direct); continue; }
+        let swapped = false;
+        for (let j = i + 1; j < seqArr.length; j++) {
+          const sj = seqArr[j];
+          const pj = freePos[j];
+          const tHere = freeTeacherAt(sj, p.day, p.s, p.e);
+          if (!tHere) continue;
+          const tThere = freeTeacherAt(subj, pj.day, pj.s, pj.e);
+          if (!tThere) continue;
+          seqArr[j] = subj;
+          seqArr[i] = sj;
+          placeAt(i, sj, tHere);
+          swapped = true;
+          break;
+        }
+        if (!swapped) deferred.push(subj);
+      }
+      if (deferred.length > 0) {
+        const emptyIdx = [];
+        for (let i = 0; i < seqArr.length; i++) {
+          const p = freePos[i];
+          if (isFree(busyG, key, p.day, p.s, p.e)) emptyIdx.push(i);
+        }
+        const stillLeft = [];
+        for (const subj of deferred) {
+          let placedIt = false;
+          for (const idx of emptyIdx) {
+            const p = freePos[idx];
+            if (!isFree(busyG, key, p.day, p.s, p.e)) continue;
+            const t = freeTeacherAt(subj, p.day, p.s, p.e);
+            if (!t) continue;
+            placeAt(idx, subj, t);
+            placedIt = true;
+            break;
+          }
+          if (!placedIt) stillLeft.push(subj);
+        }
+        const bySubj = new Map();
+        for (const s of stillLeft) bySubj.set(s, (bySubj.get(s) ?? 0) + 1);
+        for (const [subj, n] of bySubj) {
+          const t0 = candidates(g, subj)[0];
+          notes.push(`«${subj}» (${g.grade} ${g.tanda}): ${n} periodo(s) quedaron sin colocar: ${t0 ? `«${t0.name}»` : "su maestra"} no puede estar en dos grupos a la vez y no quedó hueco libre en su semana.`);
+        }
+      }
+    }
+    return { entries: created, notes };
+  }
   // Overrides de movimientos de matrícula (mge-v20): mapa key→
   // {date?, text?, deleted?} guardado como JSON en settings
   // («movement_overrides»), sincronizado como cualquier ajuste.
@@ -2205,6 +2444,16 @@
     initialRealLoad: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
+      // mge-v21: antes de borrar, la foto de la nube se materializa
+      // COMPLETA en este equipo (bajada forzada): todo documento
+      // operativo que la nube guarde queda como fila local, y su
+      // borrado de abajo genera la tumba que lo retira TAMBIÉN de la
+      // nube, por el empuje con prioridad y lotes de la v19 — como
+      // hace wipeSchoolData. Sin red, el borrado local manda y la
+      // pasada de huérfanos de la próxima entrada termina el trabajo.
+      if (cloud.mode === "cloud" && cloud.sessionActiva) {
+        try { await pullAll("Administradora", null, true); } catch { /* sin red: se sigue con la foto local */ }
+      }
       const ids = DB.tables.students.filter((s) => s.isExample === 1).map((s) => s.id);
       if (ids.length > 0) {
         for (const t of ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades"]) {
@@ -2257,6 +2506,13 @@
       const currentSY = schoolYearForISO(syCfg.startDate && todayS >= syCfg.startDate ? syCfg.startDate : todayS);
       setSetting("cobros_start", syCfg.startDate ? syCfg.startDate.slice(0, 7) : `${currentSY.split("-")[0]}-09`);
       for (const t of DB.tables.teachers) if (t.isExample === 1) updateRow("teachers", t.id, { isExample: 0 });
+      // mge-v21: pasada de huérfanos sobre la lista FINAL — los
+      // hijos de estudiantes de ejemplo que ya no estaban en la
+      // tabla (generaciones retiradas) no sobrevivían a esta carga
+      // en ninguna tabla, ni local ni en la nube.
+      sweepOrphanChildren();
+      scheduleSave();
+      schedulePush();
       return { loaded: args.rows.length };
     },
     extractStudentsFromImage: async (args) => {
@@ -2880,6 +3136,54 @@
       for (const e of args.entries) insertRow("scheduleEntries", { ...e, room: e.room ?? null, unavailable: e.unavailable ? 1 : 0 });
       return { count: args.entries.length };
     },
+    // mge-v21: organización AUTOMÁTICA del horario desde Maestros —
+    // genera los bloques que faltan (o todos, si no hay ninguno) en
+    // los periodos libres de la jornada guardada, sin choques y sin
+    // tocar lo ya colocado a mano. Idempotente: con el horario ya
+    // organizado no crea nada.
+    generateSchedule: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const teachers = DB.tables.teachers.map((t) => ({
+        name: t.name, kind: t.kind,
+        subjects: parseArr(t.subjects), grades: parseArr(t.grades),
+        tandas: parseArr(t.tandas), sections: parseArr(t.sections),
+        groups: [...teacherGroups(t)], room: t.room ?? null,
+      }));
+      const groupMap = new Map();
+      for (const s of DB.tables.students) {
+        if (s.status !== "activo") continue;
+        groupMap.set(`${s.grade}|${s.section}|${s.tanda}`, { grade: s.grade, section: s.section, tanda: s.tanda });
+      }
+      const plan = planScheduleGeneration({
+        teachers,
+        groups: [...groupMap.values()],
+        jornada: parseJornada(getSettingsMap()["jornada"]),
+        existing: DB.tables.scheduleEntries.map((e) => ({
+          grade: e.grade, section: e.section, tanda: e.tanda, weekday: e.weekday,
+          startMin: e.startMin, endMin: e.endMin, subject: e.subject,
+          teacherName: e.teacherName, room: e.room ?? null, unavailable: e.unavailable === 1,
+        })),
+      });
+      for (const e of plan.entries) {
+        insertRow("scheduleEntries", {
+          grade: e.grade, section: e.section, tanda: e.tanda, weekday: e.weekday,
+          startMin: e.startMin, endMin: e.endMin, subject: e.subject,
+          teacherName: e.teacherName, room: e.room ?? null, unavailable: 0,
+        });
+      }
+      if (plan.entries.length > 0) {
+        writeHistory([{
+          studentName: "Horarios",
+          action: `Horario organizado automáticamente desde Maestros: ${plan.entries.length} bloque(s) nuevo(s)`,
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+        }]);
+        scheduleSave();
+        schedulePush();
+      }
+      return { created: plan.entries.length, notes: plan.notes };
+    },
 
     // ---------- Calendario ----------
     saveEvent: async (args) => {
@@ -3387,6 +3691,9 @@
       // mge-v18: copias colapsadas por la limpieza de arranque diferida
       // (null mientras no corre; la entrada nunca la espera).
       bootCleanup: bootCleanupReport,
+      // mge-v21: registros huérfanos retirados por la pasada de
+      // limpieza (null mientras no corre).
+      orphanSweep: orphanSweepReport,
     };
   }
   function cloudConfigured() {
@@ -3546,18 +3853,18 @@
   const CLOUD_MAP = [
     { table: "teachers", col: "maestras", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, naturalKey: (r) => teacherNaturalKey(r), fields: (r) => ({ ...stripLocal(r) }) },
     { table: "students", col: "estudiantes", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, naturalKey: (r) => studentNaturalKey(r), fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
-    { table: "attendance", col: "asistencia", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
-    { table: "monthStatus", col: "cobros", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId) }) },
+    { table: "attendance", col: "asistencia", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentUid ?? r.studentId}__${r.date}`, keyOf: (r) => `${r.studentId}|${r.date}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.date === d.date), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "monthStatus", col: "cobros", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentUid ?? r.studentId}__${r.year}__${r.month}`, keyOf: (r) => `${r.studentId}|${r.year}|${r.month}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.year === d.year && r.month === d.month), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId) }) },
     { table: "payments", col: "pagos", docId: (r) => `p${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "pago" }) },
     { table: "moraPayments", col: "pagos", docId: (r) => `m${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), tipo: "mora" }) },
     // P17: aplicaciones de mensualidad por mes, en su propia colección.
     { table: "paymentApplications", col: "aplicaciones", docId: (r) => `a${r.uid ?? r.id}`, keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "achievements", col: "logros", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, findBy: null, fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "scheduleEntries", col: "horarios", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r), grupoKey: grupoKeyOf(r) }) },
-    { table: "grades", col: "calificaciones", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "grades", col: "calificaciones", docId: (r) => `${studentUidOf(r.studentId) ?? r.studentUid ?? r.studentId}__${r.subject}__${r.period}`, keyOf: (r) => `${r.studentId}|${r.subject}|${r.period}`, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId && r.subject === d.subject && r.period === d.period), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     { table: "calendarEvents", col: "calendario", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
     { table: "crmProspects", col: "prospectos", docId: (r) => r.uid ?? String(r.id), keyOf: (r) => r.id, fields: (r) => ({ ...stripLocal(r) }) },
-    { table: "studentMaterials", col: "materiales", docId: (r) => studentUidOf(r.studentId) ?? String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
+    { table: "studentMaterials", col: "materiales", docId: (r) => studentUidOf(r.studentId) ?? r.studentUid ?? String(r.studentId), keyOf: (r) => r.studentId, findBy: (rows, d) => rows.find((r) => r.studentId === d.studentId), fields: (r) => ({ ...stripLocal(r), studentUid: studentUidOf(r.studentId), grupoKey: studentGrupoKey(r.studentId) }) },
     // P6: el historial lleva su grupoKey (del grupo destino, o del de
     // origen si no hay destino) para que las reglas de la nube lo acoten
     // a la maestra TITULAR de ese grupo.
@@ -3675,6 +3982,13 @@
         stu = DB.tables.students.find((s) => s.uid === DB.uidAliases[studentUid]) ?? null;
       }
       if (stu) fields.studentId = stu.id;
+      // mge-v21: si el uid NO se pudo traducir (el estudiante ya no
+      // existe en este equipo), la fila conserva el studentUid de su
+      // documento: es su identidad de contenido — la limpieza de
+      // huérfanos lo usa para re-apuntar la fila si el dueño aparece
+      // y, si no, para tumbar el documento REAL de la nube (cuyo
+      // docId se nombra con ese uid, no con el número local).
+      else fields.studentUid = studentUid;
     }
     let local = null;
     if (map.findBy) {
@@ -4041,6 +4355,50 @@
   }
   function notifyUiRefresh() {
     try { window.postMessage({ type: "hatch:space:query-invalidated", payload: { queryKeys: [] } }, window.location.origin); } catch { /* noop */ }
+  }
+  // ── LIMPIEZA DE HUÉRFANOS (mge-v21) ─────────────────────────────
+  // Registros hijos (pagos, aplicaciones, moras, estados de mes,
+  // asistencia, notas, materiales, logros) cuyo estudiante YA NO
+  // EXISTE: restos de la era de ejemplo que la carga inicial real no
+  // alcanzó — su studentId apuntaba a estudiantes de generaciones ya
+  // retiradas (no estaban en la tabla al cargar) o su documento vivía
+  // solo en la nube y bajó después, cuando la poda de ejemplos (que
+  // solo cubre estudiantes y maestras) ya no corría. Invisibles en
+  // los módulos (que derivan por estudiante real), pero vivos en los
+  // respaldos totales como «#124». La pasada es idempotente y corre
+  // tras la carga real y en cada entrada de la administradora hasta
+  // quedar limpia; cada borrado va por deleteRow: tumba local y
+  // tumba en la nube con el docId correcto.
+  // SEGURIDAD: un registro SOLO se retira si su studentId no es de
+  // NINGÚN estudiante existente Y su identidad de contenido tampoco
+  // lo salva: si la fila guarda el uid de su estudiante (studentUid,
+  // conservado por la fusión cuando no pudo traducirlo) y ese uid —
+  // o su alias de generación colapsada — es de un estudiante vivo,
+  // la fila se RE-APUNTA a su dueño en vez de borrarse.
+  const ORPHAN_CHILD_TABLES = ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades", "studentMaterials"];
+  let orphanSweepReport = null;
+  function sweepOrphanChildren() {
+    if (!DB) return 0;
+    const ids = new Set(DB.tables.students.map((s) => s.id));
+    let removed = 0;
+    for (const t of ORPHAN_CHILD_TABLES) {
+      for (const r of [...DB.tables[t]]) {
+        if (ids.has(r.studentId)) continue;
+        const suid = r.studentUid ?? null;
+        if (suid) {
+          const owner = DB.tables.students.find((s) => s.uid === suid)
+            ?? (DB.uidAliases && DB.uidAliases[suid]
+              ? DB.tables.students.find((s) => s.uid === DB.uidAliases[suid])
+              : null);
+          if (owner) { r.studentId = owner.id; continue; }
+        }
+        deleteRow(t, t === "studentMaterials" ? r.studentId : r.id);
+        removed += 1;
+      }
+    }
+    if (removed > 0) scheduleSave();
+    orphanSweepReport = { removed, at: nowMs() };
+    return removed;
   }
   // Avance discreto de la limpieza de arranque (visible en getData →
   // cloudSync.bootCleanup): cuántas copias colapsó en este equipo.
@@ -5208,6 +5566,18 @@
         }
         void pushDirty();
       } catch { /* la migración se reintenta en la próxima entrada */ }
+      // LIMPIEZA DE HUÉRFANOS (mge-v21): tras la bajada completa y la
+      // deduplicación, la tabla de estudiantes de este equipo ya es
+      // la foto fiel — todo registro hijo sin estudiante dueño (los
+      // restos de ejemplo del «#124») se retira local y se tumba en
+      // la nube. Solo la Administradora (como la deduplicación): es
+      // idempotente y corre en cada entrada hasta quedar limpia.
+      try {
+        if (role === "Administradora") {
+          const orphans = sweepOrphanChildren();
+          if (orphans > 0) { scheduleSave(); void pushDirty(); }
+        }
+      } catch { /* la pasada se reintenta en la próxima entrada */ }
       // P22: AUTOCURACIÓN del marcador de fundación. El marcador
       // ajustes/fundacion solo se escribía al crear la fundadora y con el
       // error tragado: si esa escritura falló una vez, la nube quedaba
