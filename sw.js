@@ -15,7 +15,7 @@
 // equipo vuelve a tener internet. La página y el resto de estáticos
 // (íconos, fuentes) también van red-primero con respaldo en caché, para
 // que sin internet la app abra al instante desde la copia guardada.
-const CACHE = "mge-v18";
+const CACHE = "mge-v19";
 const CORE = ["./", "./index.html", "./manifest.json"];
 
 self.addEventListener("install", (event) => {

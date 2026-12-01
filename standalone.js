@@ -196,7 +196,7 @@
     // dejaban equipos con tablas vacías y marcas altas (los datos
     // «desaparecían» en ese equipo). `cloudAlerts` guarda las alertas de
     // la nube SOLO para mostrarlas (B4: jamás alimentan el bloqueo).
-    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {} };
+    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {}, condemned: {} };
   }
   // Banderas de pasos únicos (migraciones, deduplicación): viven en la
   // base; el localStorage heredado se respeta como respaldo de lectura.
@@ -419,6 +419,52 @@
       const keyId = `del:${t.table}:${t.id}`;
       return (keyUid !== null && pendingDel.has(keyUid)) || pendingDel.has(keyId);
     });
+    // La memoria de condenados (arreglo 2, mge-v19) se poda con el
+    // mismo criterio: una condena cuya tumba ya se confirmó en la nube
+    // (la tumba salió de la foto al resolverse) y que ya no tiene clave
+    // pendiente cumplió su trabajo — el documento quedó marcado
+    // borrado en la nube y no vuelve como vivo.
+    if (DB.condemned && typeof DB.condemned === "object") {
+      for (const k of Object.keys(DB.condemned)) {
+        const sep = k.lastIndexOf("|");
+        if (sep < 1) { delete DB.condemned[k]; continue; }
+        const tbl = k.slice(0, sep); const uid = k.slice(sep + 1);
+        const hasTomb = DB.tombstones.some((t) => t.table === tbl && t.uid === uid);
+        if (!hasTomb && !dirty.has(`del:${tbl}:u${uid}`)) delete DB.condemned[k];
+      }
+    }
+  }
+  // ── MEMORIA DE PERDEDORES YA CONDENADOS (arreglo 2, mge-v19) ──────
+  // La fusión no recordaba qué copias perdedoras ya había condenado:
+  // cada bajada del mismo documento duplicado (la foto inicial de los
+  // oyentes lo re-trae en CADA arranque) volvía a fabricar su tumba y
+  // sus dos claves — el «+246 por refresco» del equipo real. Ahora,
+  // antes de generar tumba + claves por un choque de identidad, se
+  // consulta (a) el conjunto PERSISTIDO de uids ya condenados y
+  // (b) las tumbas existentes POR DOCID (no solo por id local: varias
+  // tumbas hermanas del mismo documento compartían clave y solo una
+  // se procesaba por pasada; las demás quedaban huérfanas y su
+  // documento sobrevivía en la nube). Si el documento ya está
+  // condenado y su tumba sigue pendiente, no se genera NADA nuevo.
+  function tombKeyOf(t) { return t.uid ? `del:${t.table}:u${t.uid}` : `del:${t.table}:${t.id}`; }
+  function loserCondemned(table, docId, uid) {
+    if (!DB) return false;
+    for (const t of DB.tombstones ?? []) {
+      if (t.table !== table) continue;
+      if ((docId && t.docId === docId) || (uid && t.uid === uid)) {
+        if (dirty.has(tombKeyOf(t))) return true;
+      }
+    }
+    if (uid && DB.condemned && DB.condemned[`${table}|${uid}`] && dirty.has(`del:${table}:u${uid}`)) return true;
+    return false;
+  }
+  function condemnLoser(table, id, docId, uid) {
+    // Registra la condena UNA sola vez por documento: ni tumbas
+    // duplicadas para el mismo docId/uid, ni claves repetidas.
+    const already = (DB.tombstones ?? []).some((t) => t.table === table
+      && ((docId && t.docId === docId) || (uid && t.uid === uid)));
+    if (!already) DB.tombstones.push({ table, id, docId, uid: uid ?? null, updatedAt: nowMs() });
+    if (uid) { if (!DB.condemned) DB.condemned = {}; DB.condemned[`${table}|${uid}`] = nowMs(); }
   }
   let dbReadyResolve;
   const dbReady = new Promise((r) => { dbReadyResolve = r; });
@@ -436,6 +482,7 @@
     if (!DB.pullWm || typeof DB.pullWm !== "object") DB.pullWm = {};
     if (!DB.flags || typeof DB.flags !== "object") DB.flags = {};
     if (!DB.cloudAlerts || typeof DB.cloudAlerts !== "object") DB.cloudAlerts = {};
+    if (!DB.condemned || typeof DB.condemned !== "object") DB.condemned = {};
     // Migración S-4: las marcas de agua heredadas de localStorage se
     // adoptan una sola vez (la mayor de cada colección) y desde aquí
     // viven en la base; la variable del motor apunta al objeto de la base.
@@ -3300,6 +3347,11 @@
   }
   function mergeCtxRefresh(ctx, map, row) { mergeCtxRemove(ctx, map, row); mergeCtxAdd(ctx, map, row); }
 
+  // Contador de choques de identidad vistos por la fusión (mge-v19):
+  // afterLoginSync lo compara antes/después de la bajada completa
+  // para saber si la nube AÚN guarda perdedores vivos y toca re-armar
+  // la pasada de deduplicación con tumbas (arreglo 3).
+  let mergeClashSeen = 0;
   // Fusiona un documento de la nube en la tabla local: gana el updatedAt mayor.
   function mergeRemoteDoc(map, docId, data, ctx = null) {
     // Corrección P13/P14 (NaN y duplicados): la colección «pagos» guarda
@@ -3343,7 +3395,7 @@
     if (!local && map.naturalKey) {
       const nk = map.naturalKey(fields);
       local = ctx ? (ctx.byNatural.get(nk) ?? null) : (rows.find((r) => map.naturalKey(r) === nk) ?? null);
-      if (local && fields.uid && local.uid && fields.uid !== local.uid) identityClash = true;
+      if (local && fields.uid && local.uid && fields.uid !== local.uid) { identityClash = true; mergeClashSeen += 1; }
     }
     // C-2: la identidad en la nube es el uid. Se busca primero por uid y
     // luego por el docId calculado (uid, o el legado numérico en filas
@@ -3410,8 +3462,13 @@
         if (ctx) mergeCtxAdd(ctx, map, aliasLocal);
         // El contenido nuevo se republica bajo el docId-uid y el alias
         // numérico queda condenado: la nube conserva UNA identidad.
-        DB.tombstones.push({ table: map.table, id: keepId, docId, uid: null, updatedAt: nowMs() });
-        dirty.add(`del:${map.table}:${keepId}`);
+        // Arreglo 2 (mge-v19): si el alias ya estaba condenado y su
+        // tumba sigue pendiente, no se fabrica otra tumba ni otra
+        // clave de borrado — solo se republica el contenido aplicado.
+        if (!loserCondemned(map.table, docId, null)) {
+          condemnLoser(map.table, keepId, docId, null);
+          dirty.add(`del:${map.table}:${keepId}`);
+        }
         markDirty(map.table, keepId);
         scheduleSave();
         return true;
@@ -3424,9 +3481,13 @@
         if (identityClash) {
           // Gana el documento remoto: el docId-uid local anterior es la
           // identidad perdedora — queda condenado para que la nube lo
-          // marque borrado y no resucite como copia.
-          DB.tombstones.push({ table: map.table, id: local.id, docId: map.docId(local), uid: local.uid, updatedAt: nowMs() });
-          dirty.add(`del:${map.table}:u${local.uid}`);
+          // marque borrado y no resucite como copia. Arreglo 2
+          // (mge-v19): una condena ya registrada con su tumba
+          // pendiente no se vuelve a fabricar en cada bajada.
+          if (!loserCondemned(map.table, map.docId(local), local.uid)) {
+            condemnLoser(map.table, local.id, map.docId(local), local.uid);
+            dirty.add(`del:${map.table}:u${local.uid}`);
+          }
           // Alias: los hijos de la identidad local perdedora siguen a
           // la ganadora (mge-v18).
           if (map.table === "students" && local.uid && fields.uid && local.uid !== fields.uid) {
@@ -3444,8 +3505,13 @@
       if (identityClash) {
         // Gana la fila local: el documento remoto es la copia perdedora
         // y queda condenado igual (la nube converge a un documento).
-        DB.tombstones.push({ table: map.table, id: local.id, docId, uid: fields.uid, updatedAt: nowMs() });
-        dirty.add(`del:${map.table}:u${fields.uid}`);
+        // Arreglo 2 (mge-v19): este era el generador que corría en
+        // CADA bajada del perdedor — con la condena ya registrada y su
+        // tumba pendiente, no se genera nada nuevo.
+        if (!loserCondemned(map.table, docId, fields.uid)) {
+          condemnLoser(map.table, local.id, docId, fields.uid);
+          dirty.add(`del:${map.table}:u${fields.uid}`);
+        }
         // Alias: los hijos de la generación remota perdedora siguen a
         // la fila conservada (mge-v18).
         if (map.table === "students" && fields.uid && local.uid && fields.uid !== local.uid) {
@@ -3999,12 +4065,132 @@
     if (cloud.pushTimer) return;
     cloud.pushTimer = setTimeout(() => { cloud.pushTimer = null; void pushDirty(); }, delayMs ?? 400);
   }
+  // FRENO DE VOLUMEN ANTI-CUOTA (arreglo 5, mge-v19): con una cola
+  // enferma de decenas de miles de claves, la subida automática
+  // quemaba en silencio la cuota diaria de escrituras de Spark
+  // (20.000/día) sin poder vaciarla jamás, y el proyecto quedaba sin
+  // escrituras para el uso normal. El freno distingue la cola
+  // LEGÍTIMA grande (restaurar un respaldo, la limpieza heredada:
+  // miles de claves reales que SÍ drenan pasada a pasada) de la cola
+  // ENFERMA (trabajo reciclado que ninguna pasada logra resolver):
+  //   · Cada pasada procesa como máximo PUSH_PASS_BUDGET claves, en
+  //     el orden de prioridad del arreglo 4 (tumbas y estudiantes
+  //     primero): la subida va POR PARTES y la app lo dice en
+  //     español claro mientras la cola supere el umbral.
+  //   · Si una pasada completa sobre una cola grande no resuelve
+  //     NI UNA clave (la firma del reciclaje: todo rechazado o la
+  //     cuota agotada), la subida automática SE DETIENE — freno
+  //     duro — y el aviso lo dice; se rearma sola en la próxima
+  //     entrada, al volver la conexión o al volver la app al frente,
+  //     que son los disparadores naturales de sincronización.
+  //   · La BAJADA nunca se frena: sigue funcionando siempre.
+  // El trabajo no se borra ni se finge hecho: queda pendiente y
+  // visible en el contador.
+  const PUSH_BRAKE_LIMIT = 500;
+  const PUSH_PASS_BUDGET = 500;
+  let pushStalled = false;
+  function pushBrakeMessage(n) {
+    return `Hay ${n} cambios sin subir: son demasiados para subirlos de forma segura sin agotar la cuota diaria de la nube, así que la subida automática está en pausa. Tus datos están guardados en este equipo y la app sigue recibiendo lo nuevo de la nube. Avisa a la administradora para limpiar la subida pendiente.`;
+  }
+  function pushPartsMessage(n) {
+    return `Hay ${n} cambios sin subir: se están subiendo por partes para no agotar la cuota diaria de la nube, empezando por lo más importante. No cierres la app hasta que el contador llegue a cero.`;
+  }
+  // PRIORIDAD DEL EMPUJE (arreglo 4, mge-v19): primero las tumbas
+  // («del:» — son las que convergen la nube: borran los perdedores) y
+  // las filas de estudiantes/maestras; después los ajustes/categorías
+  // y el resto de hijas. Antes la foto de la cola se recorría en orden
+  // de llegada y las tumbas de la deduplicación quedaban AL FINAL,
+  // detrás de todo el trabajo viejo.
+  function pushPriority(key) {
+    if (key.startsWith("del:")) return 0;
+    if (key.startsWith("students:") || key.startsWith("teachers:")) return 1;
+    if (key === "settings:general" || key === "calendarCategories:all") return 2;
+    return 3;
+  }
+  // Subida individual de UNA fila (la vía de siempre, usada cuando no
+  // hay lotes o como reintento de un lote fallido).
+  async function pushOneRow(en) {
+    const { key, table, map, row, ref } = en;
+    try {
+      await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+      dirty.delete(key);
+      // R-3: espejo público SIN teléfono del tutor, del que baja la
+      // Coordinadora (solo gestión sube estudiantes).
+      if (map.table === "students" && (cloud.lastRole === "Administradora" || cloud.lastRole === "Directora")) {
+        try {
+          await cloud.fs.collection("estudiantesPublicos").doc(map.docId(row)).set({ ...STUDENTS_PUBLIC_MAP.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+        } catch { /* el espejo se completa en la próxima subida */ }
+      }
+      return true;
+    } catch (e) {
+      // ARREGLO 1 (mge-v19): un `permission-denied` YA NO se descarta
+      // como «resuelto». Las reglas rechazan con ESE MISMO código los
+      // conflictos de marca (`esMasReciente` exige marca estrictamente
+      // mayor): un set() con la misma marca que ya guarda la nube (el
+      // caso típico del conservado re-marcado por un choque de
+      // identidad) era rechazado, la clave salía de la cola sin que la
+      // nube cambiara, y la fusión volvía a fabricar el mismo
+      // pendiente en el siguiente arranque — el círculo que impedía
+      // que el contador se estabilizara. Ahora se RE-LEE el documento:
+      // si la nube ya guarda algo igual o más nuevo, se fusiona (gana
+      // la nube) y SOLO entonces la clave sale; si no existe o su
+      // marca es menor, la clave SE QUEDA pendiente y el error queda
+      // visible. Nada se descarta como hecho sin hacerlo.
+      if (isPermissionError(e)) {
+        const rsnap = await ref.get().catch(() => null);
+        if (rsnap?.exists && (rsnap.data().updatedAt ?? 0) >= (row.updatedAt ?? 0)) {
+          mergeRemoteDoc(map, ref.id, rsnap.data());
+          dirty.delete(key);
+          return true;
+        }
+        cloud.lastPushError = (map.col ?? table) + ": la nube rechazó la subida de un cambio y sigue pendiente en este equipo (no se perdió).";
+        return false;
+      }
+      // P22: la subida falló (red): la clave SE QUEDA en la cola, el
+      // error queda anotado y la app muestra «sin subir».
+      cloud.lastPushError = (map.col ?? table) + ": " + (e?.message ?? "sin conexión");
+      return false;
+    }
+  }
   async function pushDirty() {
     if (cloud.mode !== "cloud" || !cloud.fs || !cloud.sessionActiva || cloud.pushing) return;
     if (dirty.size === 0) return;
+    if (pushStalled) {
+      // Freno duro puesto: la subida automática no reintenta en
+      // bucle; el aviso sigue visible y la bajada sigue viva.
+      cloud.lastPushError = pushBrakeMessage(dirty.size);
+      return;
+    }
+    const startSize = dirty.size;
+    if (startSize > PUSH_BRAKE_LIMIT) cloud.lastPushError = pushPartsMessage(startSize);
     cloud.pushing = true;
-    const keys = [...dirty];
+    const keys = [...dirty].sort((a, b) => pushPriority(a) - pushPriority(b)).slice(0, PUSH_PASS_BUDGET);
     let madeProgress = false;
+    // LOTES DE FIRESTORE (arreglo 4, mge-v19): las filas SIN conflicto
+    // detectado (la nube no tiene nada más nuevo: la lectura previa ya
+    // lo comprobó) se acumulan y se escriben en lotes de hasta 500
+    // operaciones por commit, en vez de un viaje por clave. Si el SDK
+    // no ofrece lotes (o un commit falla), cada fila staged cae a la
+    // vía individual de siempre, con su misma lógica de errores.
+    const canBatch = typeof cloud.fs.batch === "function";
+    let batch = canBatch ? cloud.fs.batch() : null;
+    let batchOps = 0;
+    const staged = [];
+    const flushBatch = async () => {
+      if (!batch || staged.length === 0) { batch = canBatch ? cloud.fs.batch() : null; batchOps = 0; return; }
+      const entries = staged.splice(0, staged.length);
+      const thisBatch = batch;
+      batch = canBatch ? cloud.fs.batch() : null; batchOps = 0;
+      try {
+        await thisBatch.commit();
+        for (const en of entries) { dirty.delete(en.key); madeProgress = true; }
+      } catch {
+        // El lote no entró (red, cuota o un rechazo dentro del lote):
+        // cada fila se reintenta por la vía individual, que distingue
+        // el motivo clave a clave (arreglo 1 incluido).
+        for (const en of entries) { if (await pushOneRow(en)) madeProgress = true; }
+      }
+    };
     try {
       for (const key of keys) {
         // La cola vive en la foto guardada (persistDb): cada clave que
@@ -4157,34 +4343,42 @@
           dirty.delete(key);
           continue;
         }
-        try {
-          await ref.set({ ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() });
-          dirty.delete(key);
-          madeProgress = true;
-          // R-3: espejo público SIN teléfono del tutor, del que baja la
-          // Coordinadora (solo gestión sube estudiantes).
+        // Sin conflicto detectado (la nube no guarda nada más nuevo
+        // que esta fila): la escritura se acumula en el LOTE de
+        // Firestore (arreglo 4) o, sin lotes disponibles, va por la
+        // vía individual. El espejo público viaja en el mismo lote.
+        const en = { key, table, map, row, ref };
+        if (batch) {
+          batch.set(ref, { ...map.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+          batchOps += 1;
           if (map.table === "students" && (cloud.lastRole === "Administradora" || cloud.lastRole === "Directora")) {
-            try {
-              await cloud.fs.collection("estudiantesPublicos").doc(map.docId(row)).set({ ...STUDENTS_PUBLIC_MAP.fields(row), updatedAt: row.updatedAt ?? nowMs() });
-            } catch { /* el espejo se completa en la próxima subida */ }
+            batch.set(cloud.fs.collection("estudiantesPublicos").doc(map.docId(row)), { ...STUDENTS_PUBLIC_MAP.fields(row), updatedAt: row.updatedAt ?? nowMs() });
+            batchOps += 1;
           }
-        } catch (e) {
-          // P22: la subida falló (red): la clave SE QUEDA en la cola, el
-          // error queda anotado y la app muestra «sin subir». Antes el
-          // error se tragaba y la clave salía de la cola: el cambio se
-          // perdía en silencio como si hubiera sincronizado.
-          if (isPermissionError(e)) { dirty.delete(key); madeProgress = true; }
-          else cloud.lastPushError = (map.col ?? table) + ": " + (e?.message ?? "sin conexión");
-        }
+          staged.push(en);
+          if (batchOps >= 480) await flushBatch();
+        } else if (await pushOneRow(en)) madeProgress = true;
       }
+      await flushBatch();
     } finally {
       cloud.pushing = false;
       pruneTombstones();
       scheduleSave();
-      if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); }
+      if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); pushStalled = false; }
       else {
-        const hasNew = [...dirty].some((k) => !keys.includes(k));
-        schedulePush(madeProgress || hasNew ? 400 : 15000);
+        const resolved = keys.filter((k) => !dirty.has(k)).length;
+        if (resolved === 0 && startSize > PUSH_BRAKE_LIMIT) {
+          // FRENO DURO (arreglo 5): una pasada entera sobre una cola
+          // grande sin resolver NI UNA clave es la firma del trabajo
+          // reciclado (o de la cuota agotada): la subida automática
+          // se detiene en vez de quemar la cuota reintentando, y el
+          // aviso queda visible. Se rearma en la próxima entrada.
+          pushStalled = true;
+          cloud.lastPushError = pushBrakeMessage(dirty.size);
+        } else {
+          const hasNew = [...dirty].some((k) => !keys.includes(k));
+          schedulePush(madeProgress || hasNew ? 400 : 15000);
+        }
       }
     }
   }
@@ -4221,6 +4415,7 @@
     if (cloud.mode === "cloud" && cloud.sessionActiva && cloud.lastUser) {
       const role = cloud.lastRole ?? parseArr(cloud.lastUser.roles)[0];
       void pullAll(role, teacherRecordForUser(cloud.lastUser.id)).catch(() => {});
+      pushStalled = false; // volver al frente también rearma el freno
       void pushDirty();
     }
   });
@@ -4488,8 +4683,10 @@
   async function afterLoginSync(localUser, role) {
     cloud.lastUser = localUser;
     cloud.lastRole = role;
+    pushStalled = false; // el freno duro se rearma en cada entrada
     try {
       const teacherRec = teacherRecordForUser(localUser.id);
+      const clashesBeforePull = mergeClashSeen;
       await pullAll(role, teacherRec);
       subscribeCloud(role, teacherRec);
       await pushDirty();
@@ -4680,21 +4877,37 @@
           if (deduped > 0) scheduleSave();
           setFlag("mge_sched_dedup_v1");
         }
-        // PASADA DE DEDUPLICACIÓN POR CONTENIDO (S-1, una vez por
-        // equipo): colapsa las copias del mismo estudiante/maestra que
-        // la era de las identidades paralelas dejó conviviendo (en los
-        // datos actuales: 236 → 127 estudiantes, 23 → 12 maestras),
+        // PASADA DE DEDUPLICACIÓN POR CONTENIDO (S-1): colapsa las
+        // copias del mismo estudiante/maestra que la era de las
+        // identidades paralelas dejó conviviendo (en los datos
+        // actuales: 236 → 127 estudiantes, 23 → 12 maestras),
         // conservando el registro más completo/reciente, re-apuntando
         // sus datos hijos y dejando tumbas de las copias perdedoras
-        // para que no resuciten. La bandera vive en la base: la pasada
-        // no se repite en vano, y la fusión por clave natural (arriba)
-        // mantiene el resultado en cada bajada posterior.
+        // para que no resuciten.
+        // ARREGLO 3 (mge-v19): la pasada v1 era de UN SOLO USO por
+        // equipo — su bandera se ponía al terminar la DERIVACIÓN, no
+        // el drenaje, así que si el empuje de sus tumbas nunca se
+        // completó (cuota, cierres, refrescos), la pasada no se repetía
+        // JAMÁS y la nube conservaba los perdedores vivos para
+        // siempre (en el teléfono de la dueña la bandera se puso con
+        // v17). Ahora la pasada es REPETIBLE e IDEMPOTENTE, con
+        // bandera versionada nueva: corre en cada entrada SOLO si la
+        // bajada completa de ESTA entrada vio perdedores vivos en la
+        // nube (choques de identidad contados por la fusión) o si la
+        // bandera v2 aún no existe en este equipo. Reutiliza el mismo
+        // colapso con re-apunte de hijos de v17/v18, y sus tumbas
+        // entran en la cola con la prioridad máxima del empuje
+        // (arreglo 4: las claves «del:» van AL FRENTE).
         if (role === "Administradora" && getSettingsMap()["cloud_synced_once"] === "1"
-          && !getFlag("mge_content_dedup_v1")) {
+          && (!getFlag("mge_content_dedup_v2") || mergeClashSeen > clashesBeforePull)) {
           const cs = dedupByNaturalKey("students", true);
           const ct = dedupByNaturalKey("teachers", true);
           if (cs + ct > 0) scheduleSave();
-          setFlag("mge_content_dedup_v1");
+          setFlag("mge_content_dedup_v2");
+          // La bandera v1 queda también puesta: su trabajo es el de
+          // esta misma pasada y ningún equipo debe re-derivarlo por
+          // la vía vieja.
+          if (!getFlag("mge_content_dedup_v1")) setFlag("mge_content_dedup_v1");
         }
         void pushDirty();
       } catch { /* la migración se reintenta en la próxima entrada */ }
