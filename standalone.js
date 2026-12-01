@@ -118,6 +118,71 @@
   // Configuración del año escolar (B6), guardada como JSON en settings
   // (`school_year_config`). Sin configuración registrada, todo sigue con
   // la regla de siempre y el cierre interno es el oficial de 4 periodos.
+  // ── JORNADA ESCOLAR (mge-v20) ─────────────────────────────────────
+  // Bloques fijos del día (acto, recreos, salidas): viven en settings
+  // (clave «jornada», JSON) y viajan sincronizados como cualquier
+  // ajuste. Estas puras espejan EXACTAMENTE las de lib.ts (mismos
+  // nombres y firmas) para la batería de paridad entre motores.
+  const DEFAULT_JORNADA = [ {id:"acto",tanda:"Matutina",level:"ambas",start:465,end:480,label:"Acto cívico y religioso"}, {id:"recreo-ini-m",tanda:"Matutina",level:"Inicial",start:570,end:600,label:"Recreo Inicial"}, {id:"recreo-pri-m",tanda:"Matutina",level:"Primaria",start:615,end:640,label:"Recreo Primaria"}, {id:"salida-m",tanda:"Matutina",level:"ambas",start:720,end:720,label:"Salida matutina"}, {id:"entrada-v",tanda:"Vespertina",level:"ambas",start:810,end:810,label:"Entrada vespertina"}, {id:"recreo-ini-v",tanda:"Vespertina",level:"Inicial",start:930,end:960,label:"Recreo Inicial"}, {id:"recreo-pri-v",tanda:"Vespertina",level:"Primaria",start:975,end:1000,label:"Recreo Primaria"}, {id:"acto-salida-v",tanda:"Vespertina",level:"ambas",start:1040,end:1050,label:"Acto de salida"}, {id:"fin-v",tanda:"Vespertina",level:"ambas",start:1050,end:1050,label:"Fin de jornada"} ];
+  // Valida un arreglo de bloques y devuelve su copia normalizada, o
+  // null si CUALQUIER bloque es inválido (la jornada es un todo).
+  function validateJornadaBlocks(v) {
+    if (!Array.isArray(v) || v.length === 0) return null;
+    const out = [];
+    for (const b of v) {
+      if (!b || typeof b !== "object") return null;
+      if (typeof b.id !== "string" || b.id.length === 0) return null;
+      if (b.tanda !== "Matutina" && b.tanda !== "Vespertina") return null;
+      if (b.level !== "Inicial" && b.level !== "Primaria" && b.level !== "ambas") return null;
+      if (!Number.isFinite(b.start) || !Number.isFinite(b.end)) return null;
+      if (!(b.start >= 0 && b.start <= b.end && b.end <= 1050)) return null;
+      if (typeof b.label !== "string" || b.label.length < 1 || b.label.length > 60) return null;
+      out.push({ id: b.id, tanda: b.tanda, level: b.level, start: b.start, end: b.end, label: b.label });
+    }
+    return out;
+  }
+  function parseJornada(raw) {
+    let v = raw;
+    if (typeof raw === "string") { try { v = JSON.parse(raw); } catch { v = null; } }
+    const valid = validateJornadaBlocks(v);
+    return valid ?? DEFAULT_JORNADA.map((b) => ({ ...b }));
+  }
+  function fixedBlocksFor(jornada, tanda, level) {
+    return parseJornada(jornada)
+      .filter((b) => b.tanda === tanda && (b.level === "ambas" || b.level === level))
+      .sort((a, b) => (a.start - b.start) || (a.end - b.end))
+      .map((b) => ({ start: b.start, end: b.end, label: b.label }));
+  }
+  // Estudiantes de una maestra (pura, espejo de lib.ts): la de aula,
+  // los suyos por titularidad (teacherName derivado); la especial, el
+  // cruce grados×tandas de su ficha (con sus secciones, si las tiene).
+  function studentsOfTeacher(t, students) {
+    if (!t || !Array.isArray(students)) return [];
+    const grades = Array.isArray(t.grades) ? t.grades : [];
+    const tandas = Array.isArray(t.tandas) ? t.tandas : [];
+    const sections = Array.isArray(t.sections) ? t.sections : [];
+    return students.filter((s) => {
+      if (!s || s.status !== "activo") return false;
+      if (t.kind === "especial") {
+        return grades.includes(s.grade) && tandas.includes(s.tanda)
+          && (sections.length === 0 || sections.includes(s.section));
+      }
+      return s.teacherName === t.name;
+    });
+  }
+  // Overrides de movimientos de matrícula (mge-v20): mapa key→
+  // {date?, text?, deleted?} guardado como JSON en settings
+  // («movement_overrides»), sincronizado como cualquier ajuste.
+  function parseMovementOverrides(settingsMap) {
+    try {
+      const v = JSON.parse(settingsMap["movement_overrides"] ?? "{}");
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch { return {}; }
+  }
+  // Las puras de v20 quedan accesibles para la batería de paridad.
+  if (typeof window !== "undefined") {
+    window.__MGE_PURE__ = { DEFAULT_JORNADA, parseJornada, fixedBlocksFor, studentsOfTeacher };
+  }
   function parseSchoolYearConfig(settingsMap) {
     const fallback = { startDate: null, primariaCloses: [], inicialCloses: [], internalPeriods: 4, internalCloses: [] };
     const raw = settingsMap["school_year_config"];
@@ -558,6 +623,38 @@
     // se empujan: un equipo nuevo no puede pisar los precios de la nube.
     if (!SEEDING) { dirty.add("settings:general"); schedulePush(); }
     scheduleSave();
+  }
+  // Borra una clave de settings (mge-v20: «jornada» y
+  // «movement_overrides» al vaciar el año) marcando el documento
+  // general como pendiente de subir, como cualquier ajuste.
+  function deleteSetting(key) {
+    const i = DB.tables.settings.findIndex((r) => r.key === key);
+    if (i === -1) return;
+    DB.tables.settings.splice(i, 1);
+    // La marca del documento general de la nube es la de la fila MÁS
+    // reciente: si el borrado no la sube, el documento guardado (más
+    // nuevo que todas las filas que quedan) «gana» al empujar y la
+    // clave borrada resucita desde la nube. El borrado re-sella el
+    // documento tocando la marca de las filas restantes (sus valores
+    // no cambian).
+    const stamp = nowMs();
+    for (const r of DB.tables.settings) r.updatedAt = stamp;
+    if (!SEEDING) { dirty.add("settings:general"); schedulePush(); }
+    scheduleSave();
+  }
+  // Al adoptar el documento general de la nube, las claves de v20 que
+  // la nube YA NO trae quedan borradas también aquí (si este equipo
+  // no tiene un cambio de ajustes aún sin subir que las defienda):
+  // sin esto, un vaciado en otro equipo jamás retiraba la jornada ni
+  // los overrides de este. Las demás claves conservan la fusión
+  // aditiva de siempre.
+  function pruneV20Settings(values) {
+    if (dirty.has("settings:general")) return;
+    for (const k of ["jornada", "movement_overrides"]) {
+      if (values && typeof values === "object" && k in values) continue;
+      const i = DB.tables.settings.findIndex((r) => r.key === k);
+      if (i !== -1) { DB.tables.settings.splice(i, 1); scheduleSave(); }
+    }
   }
 
   // Historial de precios de Cobros (P13): cada mes se debe a los precios
@@ -1178,6 +1275,11 @@
   function studentIdsForTeacher(t) {
     const groups = teacherGroups(t);
     if (t.kind === "especial") {
+      // mge-v20 (espejo de studentsOfTeacher): la especial alcanza a
+      // los estudiantes del cruce grados×tandas de su ficha AUNQUE no
+      // tenga bloques en el horario; los bloques que sí imparte se
+      // suman como siempre.
+      for (const g of parseArr(t.grades)) for (const td of parseArr(t.tandas)) groups.add(`${g}|${td}`);
       const teachers = DB.tables.teachers;
       for (const e of DB.tables.scheduleEntries) {
         if (deriveEntryTeacher(teachers, e) === t.name) groups.add(`${e.grade}|${e.tanda}`);
@@ -1549,6 +1651,11 @@
     const cambioText = (sex, delta) => `${delta === 1 ? "Ingresó" : "Salió"} 1 ${sex === "M" ? "niño" : "niña"} (Cambio de grupo)`;
     let enrollmentHistory = null;
     if (role !== "Coordinadora") {
+      // mge-v20: overrides de movimientos (settings, sincronizados):
+      // una línea borrada no se emite y, si era el ingreso derivado de
+      // un estudiante, ese estudiante pasa a contar en la matrícula
+      // INICIAL de su grupo; fecha/texto del override sustituyen.
+      const movOverrides = parseMovementOverrides(settingsMap);
       enrollmentHistory = [];
       for (const Y of schoolYears) {
         const startYear = Number(Y.slice(0, 4));
@@ -1566,6 +1673,7 @@
           if (h.date > cutoff && h.date <= yearEnd) { addCand(parseGroupLabel(h.fromGroup)); addCand(parseGroupLabel(h.toGroup)); }
         }
         for (const G of cand.values()) {
+          const gSuffix = `${G.grade}|${G.section}|${G.tanda}`;
           let ib = 0, ig = 0;
           for (const s of allStudents) {
             if (enrolledInGroupAt(s, G, cutoff)) { if (s.sex === "M") ib += 1; else ig += 1; }
@@ -1578,32 +1686,53 @@
             if (!sameGroup(groupAt(s, entry), G)) continue;
             const movs = movsByStudent.get(nameKey(s)) ?? [];
             if (movs.some((m) => ENTRY_ACTIONS.has(m.action) && m.date === entry)) continue;
-            raw.push({ date: entry, sex: s.sex, delta: 1, text: entryText(s.sex, s.type === "Reinscrito" ? "Reinscrito" : "Inscrito"), ord: ord++ });
+            const key = `ingreso:${s.id}:${gSuffix}`;
+            // mge-v20: ingreso borrado por override → el estudiante
+            // cuenta en la matrícula inicial de este grupo y su línea
+            // no se emite (la aplica el filtro de overrides de abajo).
+            if (movOverrides[key]?.deleted && !enrolledInGroupAt(s, G, cutoff)) {
+              if (s.sex === "M") ib += 1; else ig += 1;
+            }
+            raw.push({ key, date: entry, sex: s.sex, delta: 1, text: entryText(s.sex, s.type === "Reinscrito" ? "Reinscrito" : "Inscrito"), ord: ord++ });
           }
           for (const h of allHistRows) {
             if (h.date <= cutoff || h.date > yearEnd) continue;
             const sex = studentByName.get(h.studentName)?.sex ?? "M";
             const from = parseGroupLabel(h.fromGroup);
             const to = parseGroupLabel(h.toGroup);
+            const key = `hist:${h.id}:${gSuffix}`;
             if (ENTRY_ACTIONS.has(h.action)) {
-              if (sameGroup(to, G)) raw.push({ date: h.date, sex, delta: 1, text: entryText(sex, h.action === "Inscrito" ? "Inscrito" : "Reinscrito"), ord: ord++ });
+              if (sameGroup(to, G)) raw.push({ key, date: h.date, sex, delta: 1, text: entryText(sex, h.action === "Inscrito" ? "Inscrito" : "Reinscrito"), ord: ord++ });
             } else if (h.action === "Transferido" || h.action === "Egresado" || h.action === "Promovido a egresado") {
-              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: exitText(sex, h.action), ord: ord++ });
+              if (sameGroup(from, G)) raw.push({ key, date: h.date, sex, delta: -1, text: exitText(sex, h.action), ord: ord++ });
             } else if (h.action === "Promovido") {
-              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: promovidoText(sex, to), ord: ord++ });
+              if (sameGroup(from, G)) raw.push({ key, date: h.date, sex, delta: -1, text: promovidoText(sex, to), ord: ord++ });
             } else if (h.action.startsWith("Cambio")) {
-              if (sameGroup(from, G)) raw.push({ date: h.date, sex, delta: -1, text: cambioText(sex, -1), ord: ord++ });
-              if (sameGroup(to, G)) raw.push({ date: h.date, sex, delta: 1, text: cambioText(sex, 1), ord: ord++ });
+              if (sameGroup(from, G)) raw.push({ key, date: h.date, sex, delta: -1, text: cambioText(sex, -1), ord: ord++ });
+              if (sameGroup(to, G)) raw.push({ key, date: h.date, sex, delta: 1, text: cambioText(sex, 1), ord: ord++ });
             }
           }
-          raw.sort((a, b) => (a.date === b.date ? a.ord - b.ord : a.date < b.date ? -1 : 1));
+          // mge-v20: los overrides se aplican ANTES de ordenar y de
+          // encadenar los conteos: la línea borrada no existe, y la
+          // fecha/texto sustituidos mandan en el orden y la lectura.
+          const effective = [];
+          for (const r of raw) {
+            const ov = movOverrides[r.key];
+            if (ov?.deleted) continue;
+            effective.push({
+              ...r,
+              date: typeof ov?.date === "string" && ov.date ? ov.date : r.date,
+              text: typeof ov?.text === "string" && ov.text ? ov.text : r.text,
+            });
+          }
+          effective.sort((a, b) => (a.date === b.date ? a.ord - b.ord : a.date < b.date ? -1 : 1));
           let cb = ib, cg = ig;
-          const lines = raw.map((r) => {
+          const lines = effective.map((r) => {
             const prevBoys = cb, prevGirls = cg;
             if (r.delta === 1) { if (r.sex === "M") cb += 1; else cg += 1; }
             else if (r.sex === "M") cb = Math.max(0, cb - 1);
             else cg = Math.max(0, cg - 1);
-            return { date: r.date, text: r.text, prevBoys, prevGirls, newBoys: cb, newGirls: cg };
+            return { key: r.key, date: r.date, text: r.text, prevBoys, prevGirls, newBoys: cb, newGirls: cg };
           });
           if (ib + ig === 0 && lines.length === 0) continue;
           enrollmentHistory.push({
@@ -1664,10 +1793,18 @@
       const count = activeStudents.filter(
         (s) => groups.has(`${s.grade}|${s.tanda}`) && (parseArr(t.sections).length === 0 || parseArr(t.sections).includes(s.section)),
       ).length;
+      // mge-v20: la especial también lleva SU conteo — el de la pura
+      // studentsOfTeacher (cruce grados×tandas de su ficha), no cero.
+      const specialCount = t.kind === "especial"
+        ? studentsOfTeacher(
+            { name: t.name, kind: t.kind, grades: parseArr(t.grades), tandas: parseArr(t.tandas), sections: parseArr(t.sections) },
+            activeStudents,
+          ).length
+        : 0;
       return {
         id: t.id, name: t.name, kind: t.kind, subjects: parseArr(t.subjects), grades: parseArr(t.grades),
         tandas: parseArr(t.tandas), sections: parseArr(t.sections), groups: [...groups], room: t.room ?? null,
-        userId: t.userId ?? null, isExample: t.isExample === 1, studentCount: t.kind === "aula" ? count : 0,
+        userId: t.userId ?? null, isExample: t.isExample === 1, studentCount: t.kind === "aula" ? count : specialCount,
       };
     });
     const visibleTeachers = role === "Maestra"
@@ -1782,6 +1919,7 @@
         id: p.id, studentId: p.studentId, year: p.year ?? null, month: p.month ?? null, payDate: p.payDate,
         concepts: parseArr(p.concepts), uniformSub: p.uniformSub ?? null, method: p.method,
         receiptLast4: p.receiptLast4 ?? null, receiptHolder: p.receiptHolder ?? null,
+        note: p.note ?? null,
         // Blindaje anti-NaN: los montos siempre salen como números.
         amountMonthly: Number(p.amountMonthly) || 0, amountMora: Number(p.amountMora) || 0, amountExtra: Number(p.amountExtra) || 0,
       })),
@@ -1800,6 +1938,9 @@
         studentId: g.studentId, subject: g.subject, period: g.period, value: g.value ?? null,
       })),
       schoolYearConfig: syConfig,
+      // mge-v20: la jornada vigente (settings «jornada» o la de
+      // siempre si nunca se guardó una).
+      jornada: parseJornada(settingsMap["jornada"]),
       events: eventRows.map((e) => ({ id: e.id, title: e.title, date: e.date, time: e.time ?? null, category: e.category })),
       categories,
       prospects: prospectRows ? prospectRows.map((p) => ({
@@ -2268,6 +2409,49 @@
       return ok;
     },
 
+    // ---------- Jornada escolar (mge-v20) ----------
+    // Los bloques fijos del día viven en settings («jornada») y se
+    // sincronizan como cualquier ajuste. Guardar valida igual que la
+    // pura parseJornada, pero rechazando en vez de caer a la de
+    // siempre: un bloque fuera de la jornada no se guarda.
+    saveJornada: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora", "Coordinadora"]);
+      const blocks = validateJornadaBlocks(args.blocks);
+      if (!blocks) {
+        throw new Error("Hay un bloque de la jornada inválido: revisa tanda, nivel, horas (de 0 a 1050, fin no antes del inicio) y nombre (de 1 a 60 caracteres).");
+      }
+      setSetting("jornada", JSON.stringify(blocks));
+      return ok;
+    },
+
+    // ---------- Movimientos de matrícula editables (mge-v20) ----------
+    // La bitácora de matrícula se DERIVA; lo que la dueña corrige a
+    // mano vive como override en settings («movement_overrides»),
+    // sincronizado como cualquier ajuste.
+    updateEnrollmentMovement: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      if (typeof args.key !== "string" || !args.key) throw new Error("Falta la clave del movimiento.");
+      if (args.date != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(args.date))) throw new Error("La fecha del movimiento debe ser AAAA-MM-DD.");
+      const map = parseMovementOverrides(getSettingsMap());
+      const entry = { ...(map[args.key] ?? {}) };
+      if (args.date != null) entry.date = String(args.date);
+      if (args.text != null) entry.text = String(args.text);
+      map[args.key] = entry;
+      setSetting("movement_overrides", JSON.stringify(map));
+      return ok;
+    },
+    deleteEnrollmentMovement: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      if (typeof args.key !== "string" || !args.key) throw new Error("Falta la clave del movimiento.");
+      const map = parseMovementOverrides(getSettingsMap());
+      map[args.key] = { ...(map[args.key] ?? {}), deleted: true };
+      setSetting("movement_overrides", JSON.stringify(map));
+      return ok;
+    },
+
     // ---------- Cobros (sin tocar su lógica acordada) ----------
     registerPayment: async (args) => {
       const info = requireSession(args.token);
@@ -2356,7 +2540,7 @@
         concepts: JSON.stringify(args.concepts), uniformSub: args.uniformSub ?? null, method: args.method,
         receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
         amountMonthly: monthlyMoney, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
-        note: null, createdAt: nowMs(),
+        note: args.note ?? null, createdAt: nowMs(),
       });
       const paymentId = inserted.id;
       if (plan) applyMonthlyPlanSA({ paymentId, studentId: args.studentId, payDate: args.payDate, plan });
@@ -2465,10 +2649,60 @@
         uniformSub: args.uniformSub ?? null, method: args.method,
         receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
         amountMonthly: monthlyMoney, amountMora: args.amountMora ?? 0, amountExtra: args.amountExtra ?? 0,
+        note: args.note !== undefined ? (args.note ?? null) : (old.note ?? null),
       });
       if (plan) applyMonthlyPlanSA({ paymentId: args.paymentId, studentId, payDate: args.payDate, plan });
       applyMoraSA({ studentId, payDate: args.payDate, paymentId: args.paymentId, amountMora: args.amountMora ?? 0, pendingMora: args.pendingMora ?? [] });
       return { paymentId: args.paymentId };
+    },
+    // Borrar un pago (mge-v20, SOLO Administradora): espejo del
+    // servidor — se revierten las aplicaciones y moras del pago con
+    // la MISMA reconciliación de estados de mes que usa la reversión
+    // de updatePayment, y después se borra el pago.
+    deletePayment: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const settingsMap = getSettingsMap();
+      const history = parsePriceHistory(settingsMap);
+      const old = findRow("payments", args.paymentId);
+      if (!old) throw new Error("Ese pago ya no existe.");
+      const studentId = old.studentId;
+      const allApps = DB.tables.paymentApplications.filter((a) => a.studentId === studentId);
+      const oldApps = allApps.filter((a) => a.paymentId === args.paymentId);
+      const appRows = allApps.filter((a) => a.paymentId !== args.paymentId);
+      const oldMora = DB.tables.moraPayments.filter((p) => p.paymentId === args.paymentId);
+      const msRowsRaw = DB.tables.monthStatus.filter((r) => r.studentId === studentId);
+      // Reversión: fuera las aplicaciones y moras de ESTE pago, con su
+      // reconciliación de estados de mes y sellos de mora.
+      for (const a of oldApps) deleteRow("paymentApplications", a.id);
+      for (const mp of oldMora) deleteRow("moraPayments", mp.id);
+      const restMora = DB.tables.moraPayments.filter((p) => p.studentId === studentId);
+      const affected = new Map();
+      for (const a of oldApps) affected.set(`${a.year}-${a.month}`, { year: a.year, month: a.month });
+      for (const mp of oldMora) affected.set(`${mp.originYear}-${mp.originMonth}`, { year: mp.originYear, month: mp.originMonth });
+      for (const { year: y, month: m } of affected.values()) {
+        const ms = msRowsRaw.find((r) => r.year === y && r.month === m);
+        if (!ms) continue;
+        const cuotaM = priceForMonthSA(history, y, m).cuota;
+        const coveredByOthers = appRows
+          .filter((a) => a.year === y && a.month === m)
+          .reduce((acc, a) => acc + (Number(a.amount) || 0), 0) >= cuotaM && cuotaM > 0;
+        const set = {};
+        if (ms.status === "Pagado" && ms.payDate === old.payDate && !coveredByOthers) {
+          if (ms.moraFrom) { set.status = "En mora"; set.payDate = null; }
+          else { deleteRow("monthStatus", ms.id); continue; }
+        }
+        if (ms.moraTo === old.payDate) {
+          const moraPrice = priceForMonthSA(history, y, m).mora;
+          const moraPaid = restMora
+            .filter((p) => p.originYear === y && p.originMonth === m)
+            .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+          if (moraPaid < moraPrice) set.moraTo = null;
+        }
+        if (Object.keys(set).length > 0) updateRow("monthStatus", ms.id, set);
+      }
+      deleteRow("payments", args.paymentId);
+      return ok;
     },
     setMonthStatus: async (args) => {
       const info = requireSession(args.token);
@@ -2582,6 +2816,13 @@
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
       const t = findRow("teachers", args.id);
+      // mge-v20: los conteos guardados a su nombre (teacherEnrollments)
+      // caen con la ficha, no quedan huérfanos.
+      if (t) {
+        for (const e of [...DB.tables.teacherEnrollments]) {
+          if (e.teacherName === t.name) deleteRow("teacherEnrollments", e.id);
+        }
+      }
       deleteRow("teachers", args.id);
       // PUNTO 28: eliminar una ficha (p. ej. una predeterminada que nunca
       // se vinculó) queda registrado en el Historial.
@@ -3050,6 +3291,60 @@
           ? "Este respaldo es de la versión anterior: no trae el reparto por meses de los pagos adelantados (P17), así que esos meses pueden verse como si faltara aplicar el pago. Todo lo demás se restauró."
           : null,
       };
+    },
+
+    // ---------- Vaciado de fin de año (mge-v20, SOLO Administradora) ----------
+    // Deja el colegio en blanco OPERATIVO para el próximo año: fuera
+    // estudiantes, cobros, asistencia, horarios, calendario, CRM,
+    // materiales, importación, conteos, entendidos y el historial —
+    // pero las CUENTAS, las fichas de maestras y el personal quedan
+    // intactos, y de settings solo caen «jornada» y
+    // «movement_overrides» (cuota, mora, listas, año escolar,
+    // price_history, cobros_start y example_mode se conservan).
+    wipeSchoolData: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      // El orden importa: las hijas cuyo docId de nube se nombra con
+      // el uid de su estudiante (asistencia, cobros por mes,
+      // materiales) se borran ANTES que los estudiantes — si el
+      // estudiante ya no está, su tumba saldría con un docId
+      // equivocado y el documento real quedaría vivo en la nube.
+      const WIPE_TABLES = ["attendance", "monthStatus", "studentMaterials", "payments", "paymentApplications", "moraPayments", "achievements", "scheduleEntries", "calendarEvents", "calendarCategories", "crmProspects", "historyLog", "importRows", "teacherEnrollments", "reminderAcks", "students"];
+      const wipeSet = new Set(WIPE_TABLES);
+      // (a) Primero se purga la cola local de todo lo pendiente de las
+      // tablas operativas: ese trabajo ya no existe y no debe subir
+      // como fantasma tras el vaciado.
+      for (const key of [...dirty]) {
+        if (key === "calendarCategories:all" || key === "studentMaterials:all") { dirty.delete(key); continue; }
+        const table = key.startsWith("del:") ? key.split(":")[1] : key.slice(0, key.indexOf(":"));
+        if (wipeSet.has(table)) dirty.delete(key);
+      }
+      // (b) Borrado por el camino normal del motor: cada fila conocida
+      // por la nube genera su tumba «del:» (prioridad máxima y por
+      // lotes, v19) y las puramente locales desaparecen sin pendientes.
+      for (const table of WIPE_TABLES) {
+        if (table === "calendarCategories") continue; // sin id: va por su clave colectiva
+        if (table === "studentMaterials") {
+          for (const r of [...DB.tables.studentMaterials]) deleteRow("studentMaterials", r.studentId);
+          continue;
+        }
+        for (const r of [...DB.tables[table]]) deleteRow(table, r.id);
+      }
+      DB.tables.calendarCategories = [];
+      dirty.add("calendarCategories:all");
+      // (c) De settings solo caen la jornada y los overrides.
+      deleteSetting("jornada");
+      deleteSetting("movement_overrides");
+      // (e) UN solo asiento en el historial, como los demás del motor.
+      writeHistory([{
+        studentName: "Colegio",
+        action: `Vaciado de fin de año hecho por ${info.user.name}`,
+        fromGroup: null, toGroup: null,
+        roleName: `${info.role} · ${info.user.name}`,
+        date: todayISO(),
+      }]);
+      scheduleSave(); schedulePush();
+      return ok;
     },
   };
 
@@ -3870,6 +4165,7 @@
             const row = DB.tables.settings.find((r) => r.key === k);
             if (row) row.value = String(v); else DB.tables.settings.push({ key: k, value: String(v), updatedAt: data.updatedAt ?? nowMs() });
           }
+          pruneV20Settings(data.values ?? {});
           scheduleSave();
         }
       }
@@ -4051,6 +4347,7 @@
       if (row) { row.value = String(v); row.updatedAt = stamp ?? nowMs(); }
       else DB.tables.settings.push({ id: ++DB.seq.settings, key: k, value: String(v), updatedAt: stamp ?? nowMs() });
     }
+    pruneV20Settings(values);
     scheduleSave();
   }
   // Un rechazo por PERMISOS es permanente (este rol no puede escribir ese
