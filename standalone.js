@@ -546,7 +546,7 @@
     markDirty(table, id);
     return row;
   }
-  function deleteRow(table, id) {
+  function deleteRow(table, id, opts = {}) {
     const i = DB.tables[table].findIndex((r) => (table === "studentMaterials" ? r.studentId === id : r.id === id));
     if (i === -1) return;
     const [row] = DB.tables[table].splice(i, 1);
@@ -554,7 +554,22 @@
     // colecciones se nombran por claves compuestas, no por el id local).
     let docId = null;
     try { const m = mapFor(table); if (m && row) docId = m.docId(row); } catch { docId = null; }
-    DB.tombstones.push({ table, id, docId, uid: row?.uid ?? null, updatedAt: nowMs() });
+    // mge-v22 (blindaje): la tumba nace SELLADA. «explicit» = acción
+    // expresa y puntual de la administradora/directora sobre ESE
+    // registro (borrar un estudiante, eliminar una maestra, vaciar el
+    // año, carga inicial real). «ex: 1» = la víctima era de ejemplo (o
+    // hija de un estudiante de ejemplo). Solo las tumbas con uno de
+    // estos sellos pueden matar a un registro NO-ejemplo en otro
+    // equipo; las demás solo valen contra filas de ejemplo.
+    let ex = 0;
+    if (row) {
+      if (row.isExample === 1) ex = 1;
+      else if (table !== "students" && table !== "teachers" && row.studentId != null) {
+        const owner = findRow("students", row.studentId);
+        if (owner && owner.isExample === 1) ex = 1;
+      }
+    }
+    DB.tombstones.push({ table, id, docId, uid: row?.uid ?? null, updatedAt: nowMs(), ...(opts.explicit ? { explicit: true } : {}), ...(ex ? { ex: 1 } : {}) });
     // La cola se identifica por la IDENTIDAD del registro (su uid en las
     // tablas C-2), no por el número local: un mismo registro jamás ocupa
     // dos entradas aunque su número local se remapee en una fusión.
@@ -762,12 +777,19 @@
     if (uid && DB.condemned && DB.condemned[`${table}|${uid}`] && dirty.has(`del:${table}:u${uid}`)) return true;
     return false;
   }
-  function condemnLoser(table, id, docId, uid) {
+  function condemnLoser(table, id, docId, uid, loserIsExample = false) {
     // Registra la condena UNA sola vez por documento: ni tumbas
     // duplicadas para el mismo docId/uid, ni claves repetidas.
+    // mge-v22: la tumba de choque nace marcada «via: "clash"» y con el
+    // sello «ex: 1» si el perdedor era de ejemplo. Una condena de
+    // choque es segura por construcción: el documento ganador EXISTE
+    // en la nube (es el que llegó, o la fila que se republica al
+    // fusionar), así que el registro sobrevive en todos los equipos
+    // aunque esta tumba se obedezca — por eso el silencio del modo
+    // ejemplo (pushDirty) no la cubre.
     const already = (DB.tombstones ?? []).some((t) => t.table === table
       && ((docId && t.docId === docId) || (uid && t.uid === uid)));
-    if (!already) DB.tombstones.push({ table, id, docId, uid: uid ?? null, updatedAt: nowMs() });
+    if (!already) DB.tombstones.push({ table, id, docId, uid: uid ?? null, updatedAt: nowMs(), via: "clash", ...(loserIsExample ? { ex: 1 } : {}) });
     if (uid) { if (!DB.condemned) DB.condemned = {}; DB.condemned[`${table}|${uid}`] = nowMs(); }
   }
   let dbReadyResolve;
@@ -2326,7 +2348,9 @@
         for (const r of [...DB.tables[t]]) if (r.studentId === args.id) deleteRow(t, r.id);
       }
       for (const r of [...DB.tables.studentMaterials]) if (r.studentId === args.id) deleteRow("studentMaterials", r.studentId);
-      deleteRow("students", args.id);
+      // mge-v22: borrado EXPRESO sobre este estudiante — su tumba
+      // lleva el sello que los demás equipos obedecen.
+      deleteRow("students", args.id, { explicit: true });
       return ok;
     },
 
@@ -2460,7 +2484,9 @@
           for (const r of [...DB.tables[t]]) if (ids.includes(r.studentId)) deleteRow(t, r.id);
         }
         for (const r of [...DB.tables.studentMaterials]) if (ids.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
-        for (const id of ids) deleteRow("students", id);
+        // mge-v22: la carga inicial real es un acto expreso de la
+        // administradora: las tumbas de los ejemplos salen selladas.
+        for (const id of ids) deleteRow("students", id, { explicit: true });
       }
       // Arranque EN BLANCO (lote 2026-11-30): la carga real no hereda
       // NINGUNA actividad de la etapa de ejemplo — ni bloques de
@@ -3079,7 +3105,8 @@
           if (e.teacherName === t.name) deleteRow("teacherEnrollments", e.id);
         }
       }
-      deleteRow("teachers", args.id);
+      // mge-v22: eliminar una maestra es un acto expreso — tumba sellada.
+      deleteRow("teachers", args.id, { explicit: true });
       // PUNTO 28: eliminar una ficha (p. ej. una predeterminada que nunca
       // se vinculó) queda registrado en el Historial.
       if (t) {
@@ -3629,10 +3656,12 @@
       for (const table of WIPE_TABLES) {
         if (table === "calendarCategories") continue; // sin id: va por su clave colectiva
         if (table === "studentMaterials") {
-          for (const r of [...DB.tables.studentMaterials]) deleteRow("studentMaterials", r.studentId);
+          for (const r of [...DB.tables.studentMaterials]) deleteRow("studentMaterials", r.studentId, { explicit: true });
           continue;
         }
-        for (const r of [...DB.tables[table]]) deleteRow(table, r.id);
+        // mge-v22: el vaciado es EL acto expreso por excelencia —
+        // todas sus tumbas salen selladas.
+        for (const r of [...DB.tables[table]]) deleteRow(table, r.id, { explicit: true });
       }
       DB.tables.calendarCategories = [];
       dirty.add("calendarCategories:all");
@@ -3694,6 +3723,10 @@
       // mge-v21: registros huérfanos retirados por la pasada de
       // limpieza (null mientras no corre).
       orphanSweep: orphanSweepReport,
+      // mge-v22: EL BLINDAJE — borrados que este equipo se negó a
+      // ejecutar o a propagar contra estudiantes/maestras que no son
+      // de ejemplo, con las últimas anotaciones del registro.
+      shield: { ...shieldReport, log: Array.isArray(DB?.shieldLog) ? DB.shieldLog.slice(-5) : [] },
     };
   }
   function cloudConfigured() {
@@ -4048,6 +4081,16 @@
       // reciente) y la tumba se reevalúa en la próxima bajada.
       const target = local ?? aliasLocal;
       if (!target) return false;
+      // mge-v22 (blindaje): una tumba SIN sello expreso jamás mata a
+      // un estudiante o una maestra que no sea de ejemplo en este
+      // equipo — venga de donde venga (así cayeron 75 estudiantes
+      // reales el 2026-12-01: tumbas fabricadas por la fusión de un
+      // perfil enfermo en modo ejemplo). El registro se conserva y
+      // el rechazo queda anotado en el diagnóstico visible.
+      if ((map.table === "students" || map.table === "teachers") && target.isExample !== 1 && data.explicit !== true) {
+        noteShield("refusedTombs", `${map.table}:${target.firstNames ?? target.name ?? target.id}`);
+        return false;
+      }
       if (target.uid && fields.uid !== target.uid && map.docId(target) !== docId) return false;
       if (dirty.has(dirtyKeyFor(map.table, target.id))) return false;
       if (target.studentId != null && dirty.has(`${map.table}:${target.studentId}`)) return false;
@@ -4065,7 +4108,7 @@
         const keepId = aliasLocal.id;
         const keepUid = aliasLocal.uid;
         if (ctx) mergeCtxRemove(ctx, map, aliasLocal);
-        Object.assign(aliasLocal, fields, { updatedAt: remoteUpdated });
+        Object.assign(aliasLocal, guardExampleStamp(map, aliasLocal, fields), { updatedAt: remoteUpdated });
         aliasLocal.id = keepId;
         aliasLocal.uid = keepUid;
         if (ctx) mergeCtxAdd(ctx, map, aliasLocal);
@@ -4075,7 +4118,7 @@
         // tumba sigue pendiente, no se fabrica otra tumba ni otra
         // clave de borrado — solo se republica el contenido aplicado.
         if (!loserCondemned(map.table, docId, null)) {
-          condemnLoser(map.table, keepId, docId, null);
+          condemnLoser(map.table, keepId, docId, null, fields.isExample === 1);
           dirty.add(`del:${map.table}:${keepId}`);
         }
         markDirty(map.table, keepId);
@@ -4094,7 +4137,7 @@
           // (mge-v19): una condena ya registrada con su tumba
           // pendiente no se vuelve a fabricar en cada bajada.
           if (!loserCondemned(map.table, map.docId(local), local.uid)) {
-            condemnLoser(map.table, local.id, map.docId(local), local.uid);
+            condemnLoser(map.table, local.id, map.docId(local), local.uid, local.isExample === 1);
             dirty.add(`del:${map.table}:u${local.uid}`);
           }
           // Alias: los hijos de la identidad local perdedora siguen a
@@ -4105,7 +4148,7 @@
           }
         }
         if (ctx) mergeCtxRemove(ctx, map, local);
-        Object.assign(local, fields, { updatedAt: remoteUpdated });
+        Object.assign(local, guardExampleStamp(map, local, fields), { updatedAt: remoteUpdated });
         if (keepId != null) local.id = keepId;
         if (ctx) mergeCtxAdd(ctx, map, local);
         scheduleSave();
@@ -4117,9 +4160,21 @@
         // Arreglo 2 (mge-v19): este era el generador que corría en
         // CADA bajada del perdedor — con la condena ya registrada y su
         // tumba pendiente, no se genera nada nuevo.
-        if (!loserCondemned(map.table, docId, fields.uid)) {
-          condemnLoser(map.table, local.id, docId, fields.uid);
+        // mge-v22 (blindaje — LA rama del incidente 127→52): si el
+        // documento perdedor NO es de ejemplo, NO se condena. Su tumba
+        // mataría al estudiante en todos los equipos sanos si esta
+        // copia local jamás llega a la nube (copia divergente de un
+        // perfil enfermo): el ganador local no tiene por qué existir
+        // en la nube, y sin documento ganador que lo resucite, la
+        // pérdida es permanente y se propaga. El perdedor de ejemplo
+        // sí se condena como siempre: su contenido vive en la fila
+        // local y su identidad es desechable.
+        const shieldedClash = (map.table === "students" || map.table === "teachers") && fields.isExample !== 1;
+        if (!shieldedClash && !loserCondemned(map.table, docId, fields.uid)) {
+          condemnLoser(map.table, local.id, docId, fields.uid, fields.isExample === 1);
           dirty.add(`del:${map.table}:u${fields.uid}`);
+        } else if (shieldedClash) {
+          noteShield("refusedTombs", `condena omitida en choque: ${map.table}:${fields.uid ?? docId}`);
         }
         // Alias: los hijos de la generación remota perdedora siguen a
         // la fila conservada (mge-v18).
@@ -4230,7 +4285,11 @@
     }
     return set;
   }
-  function collapseStudentCopies(loser, keeper, withDelete, ctx) {
+  function collapseStudentCopies(loser, keeper, withDelete, ctx, noTomb = false) {
+    // noTomb (mge-v22): perdedor y conservado comparten uid — la nube
+    // conoce UNA sola identidad; todo retiro de este empalme es solo
+    // local, jamás genera tumbas (tumbar el documento compartido
+    // mataría también al conservado en todos los equipos).
     for (const t of STUDENT_CHILD_TABLES) {
       const byStudent = ctx.childByStudent.get(t);
       const children = byStudent.get(loser.id) ?? [];
@@ -4242,7 +4301,7 @@
         const ck = ckOf(child);
         const clash = ck !== null && keeperSet.has(ck);
         if (clash) {
-          if (withDelete) deleteRow(t, child.id);
+          if (withDelete && !noTomb) deleteRow(t, child.id);
           else { const i = DB.tables[t].indexOf(child); if (i !== -1) DB.tables[t].splice(i, 1); }
         } else {
           if (withDelete) updateRow(t, child.id, { studentId: keeper.id });
@@ -4264,7 +4323,7 @@
       const movedM = [];
       for (const m of [...mats]) {
         if (keeperHas) {
-          if (withDelete) deleteRow("studentMaterials", m.studentId);
+          if (withDelete && !noTomb) deleteRow("studentMaterials", m.studentId);
           else { const i = DB.tables.studentMaterials.indexOf(m); if (i !== -1) DB.tables.studentMaterials.splice(i, 1); }
         } else if (withDelete) {
           m.studentId = keeper.id; m.updatedAt = nowMs();
@@ -4286,7 +4345,7 @@
       if (!DB.uidAliases) DB.uidAliases = {};
       DB.uidAliases[loser.uid] = keeper.uid;
     }
-    if (withDelete) deleteRow("students", loser.id);
+    if (withDelete && !noTomb) deleteRow("students", loser.id);
     else { const i = DB.tables.students.indexOf(loser); if (i !== -1) DB.tables.students.splice(i, 1); }
   }
   function collapseOneGroup(table, group, withDelete, ctx) {
@@ -4296,7 +4355,22 @@
     let collapsed = 0;
     for (const loser of group) {
       if (loser === keeper) continue;
-      if (table === "students") collapseStudentCopies(loser, keeper, withDelete, ctx);
+      // mge-v22 (blindaje del colapso): el grupo ya garantiza
+      // identidad de contenido IDÉNTICA (misma clave natural) — son
+      // generaciones del mismo registro, no dos personas. El colapso
+      // es seguro por construcción: el conservado queda marcado para
+      // subir (su documento existirá en la nube y resucita al
+      // registro en cualquier equipo que obedezca la tumba del
+      // perdedor) y el alias uid perdedor → conservado queda
+      // persistido como constancia recuperable. La ÚNICA forma
+      // letal era perdedor y conservado con el MISMO uid: tumbar el
+      // documento compartido mataba también al conservado — ese
+      // empalme es solo local, sin tumba (noTomb).
+      const sameUid = loser.uid != null && keeper.uid != null && loser.uid === keeper.uid;
+      if (!sameUid && loser.isExample !== 1) {
+        noteShield("guardedCollapses", `${table}:${loser.firstNames ?? loser.name ?? loser.id}`);
+      }
+      if (table === "students") collapseStudentCopies(loser, keeper, withDelete, ctx, sameUid);
       else {
         // Maestras: lo que cuelga del nombre (bloques de horario y
         // conteos) pasa al nombre conservado, y la vinculación de
@@ -4315,7 +4389,8 @@
           if (withDelete) updateRow("teachers", keeper.id, { userId: loser.userId });
           else keeper.userId = loser.userId;
         }
-        if (withDelete) deleteRow("teachers", loser.id);
+        // mge-v22: mismo uid = empalme solo local, sin tumba.
+        if (withDelete && !sameUid) deleteRow("teachers", loser.id);
         else { const i = DB.tables.teachers.indexOf(loser); if (i !== -1) DB.tables.teachers.splice(i, 1); }
       }
       collapsed += 1;
@@ -4377,6 +4452,44 @@
   // la fila se RE-APUNTA a su dueño en vez de borrarse.
   const ORPHAN_CHILD_TABLES = ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades", "studentMaterials"];
   let orphanSweepReport = null;
+  // ------------------------------------------------------------------
+  // EL BLINDAJE (mge-v22) — incidente 127→52 del 2026-12-01: un perfil
+  // en MODO EJEMPLO con copias divergentes de estudiantes reales (otra
+  // identidad, misma clave natural, marcas frescas) condenó en su
+  // bajada los documentos canónicos de la nube y empujó 75 tumbas; los
+  // equipos sanos las aplicaron sin defensa y perdieron 75 estudiantes
+  // para siempre (reproducido en el arnés v22 sobre el código anterior).
+  // Regla de construcción desde v22: NINGÚN proceso de sincronización
+  // (bajada, fusión, poda, deduplicación, huérfanos, restablecimiento)
+  // puede eliminar ni tumbar a un estudiante o una maestra que NO sea
+  // de ejemplo, en ningún equipo, nunca. Las únicas tumbas que un
+  // equipo obedece contra un registro real son las EXPRESAS (acción
+  // puntual de la administradora/directora sobre ese registro, sello
+  // «explicit») y las de ejemplo (sello «ex: 1»). Todo rechazo se
+  // cuenta aquí y queda anotado en el registro persistido
+  // `DB.shieldLog`; la interfaz lo ve en `cloudSync.shield`.
+  let shieldReport = { refusedTombs: 0, guardedCollapses: 0, mutedDeletes: 0, exampleStampsBlocked: 0, at: null };
+  function noteShield(kind, detail) {
+    shieldReport = { ...shieldReport, [kind]: (shieldReport[kind] ?? 0) + 1, at: nowMs() };
+    try {
+      const log = Array.isArray(DB.shieldLog) ? DB.shieldLog : (DB.shieldLog = []);
+      log.push({ at: nowMs(), kind, detail: String(detail ?? "").slice(0, 120) });
+      if (log.length > 50) log.splice(0, log.length - 50);
+    } catch { /* la base aún no existe: el conteo en memoria basta */ }
+    scheduleSave();
+  }
+  // mge-v22 (blindaje): una vez real, siempre real — al fusionar, un
+  // documento remoto jamás vuelve «de ejemplo» a una fila local que no
+  // lo es. Esa marca heredada era la que luego armaba la poda de
+  // ejemplos y la deduplicación contra los estudiantes de la carga
+  // real.
+  function guardExampleStamp(map, local, fields) {
+    if ((map.table === "students" || map.table === "teachers") && local.isExample !== 1 && fields.isExample === 1) {
+      noteShield("exampleStampsBlocked", `${map.table}:${local.firstNames ?? local.name ?? local.id}`);
+      return { ...fields, isExample: local.isExample ?? 0 };
+    }
+    return fields;
+  }
   function sweepOrphanChildren() {
     if (!DB) return 0;
     const ids = new Set(DB.tables.students.map((s) => s.id));
@@ -4520,6 +4633,9 @@
         const data = aj.data();
         if ((data.updatedAt ?? 0) > (getSettingsMap()["__cloud_updated"] ? Number(getSettingsMap()["__cloud_updated"]) : 0)) {
           for (const [k, v] of Object.entries(data.values ?? {})) {
+            // mge-v22: las claves de estado local nunca se aplican
+            // desde la nube (ver el empuje de ajustes).
+            if (k === "example_mode" || k === "cloud_synced_once") continue;
             const row = DB.tables.settings.find((r) => r.key === k);
             if (row) row.value = String(v); else DB.tables.settings.push({ key: k, value: String(v), updatedAt: data.updatedAt ?? nowMs() });
           }
@@ -4701,6 +4817,8 @@
   function applyRemoteSettings(values, stamp) {
     for (const [k, v] of Object.entries(values ?? {})) {
       if (k === "__cloud_updated") continue;
+      // mge-v22: estado local del equipo; nunca viene de la nube.
+      if (k === "example_mode" || k === "cloud_synced_once") continue;
       const row = DB.tables.settings.find((r) => r.key === k);
       if (row) { row.value = String(v); row.updatedAt = stamp ?? nowMs(); }
       else DB.tables.settings.push({ id: ++DB.seq.settings, key: k, value: String(v), updatedAt: stamp ?? nowMs() });
@@ -4875,6 +4993,13 @@
           } catch { /* sin permiso o sin red: se reintenta en el próximo empuje */ }
           const values = getSettingsMap();
           delete values["__cloud_updated"];
+          // mge-v22 (blindaje): «example_mode» y «cloud_synced_once»
+          // son estado de ESTE equipo y jamás viajan en el documento
+          // general: un perfil en modo ejemplo no puede devolver a los
+          // equipos sanos a modo ejemplo por LWW (sus marcas de ajustes
+          // se refrescan en cada arranque y ganarían siempre).
+          delete values["example_mode"];
+          delete values["cloud_synced_once"];
           const ref = cloud.fs.collection("ajustes").doc("general");
           const snap = await ref.get().catch(() => null);
           const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
@@ -4933,6 +5058,20 @@
           const tomb = idStr.startsWith("u")
             ? DB.tombstones.find((t) => t.table === table && t.uid === idStr.slice(1))
             : DB.tombstones.find((t) => t.table === table && String(t.id) === idStr);
+          // mge-v22 (blindaje): un equipo en MODO EJEMPLO es local y
+          // mudo contra un sistema que ya tuvo su carga real: ninguna
+          // tumba suya sin sello (ni expresa ni de ejemplo) sale de
+          // este equipo — salvo las condenas de choque («clash»), cuyo
+          // documento ganador existe en la nube por construcción y son
+          // el motor de la convergencia entre generaciones. La clave
+          // se descarta y queda constancia en el diagnóstico
+          // (cloudSync.shield).
+          if (tomb && !tomb.explicit && tomb.ex !== 1 && tomb.via !== "clash" && getSettingsMap()["example_mode"] === "1") {
+            noteShield("mutedDeletes", key);
+            dirty.delete(key);
+            madeProgress = true;
+            continue;
+          }
           let resolved = true;
           if (map && tomb) {
             const docId = tomb.docId ?? null;
@@ -4940,7 +5079,11 @@
               const ref = cloud.fs.collection(map.col).doc(docId);
               const writeTomb = async () => {
                 const snap = await ref.get();
-                if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt }, { merge: true });
+                // mge-v22: el sello «explicit» viaja EN el documento: es
+                // lo único que autoriza a otro equipo a obedecer esta
+                // tumba contra un estudiante/maestra que no sea de
+                // ejemplo (ver la guarda en mergeRemoteDoc).
+                if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt, ...(tomb.explicit ? { explicit: true } : {}) }, { merge: true });
               };
               try { await writeTomb(); }
               catch (e) {
