@@ -84,6 +84,20 @@
       r?.entryDate ?? "",
     ].join("|");
   }
+  // CLAVE DÉBIL del estudiante (mge-v23): el MISMO niño sin la fecha
+  // de ingreso. La clave natural la incluye, así que una copia con la
+  // fecha ya completada a mano y la fila de la lista oficial (fecha en
+  // blanco) NUNCA comparten clave ni uid determinista: la
+  // deduplicación por contenido no puede ver que son el mismo niño.
+  // La carga inicial y la pasada correctiva emparejan por esta clave:
+  // nombre + grado + sección + tanda identifican al niño; la fecha es
+  // un DATO que se completa, no parte de quién es.
+  function studentWeakKey(r) {
+    return [
+      normKeyText(`${r?.firstNames ?? ""} ${r?.lastNames ?? ""}`),
+      normKeyText(r?.grade ?? ""), normKeyText(r?.section ?? "A"), normKeyText(r?.tanda ?? ""),
+    ].join("|");
+  }
   function teacherNaturalKey(r) {
     return normKeyText(String(r?.name ?? "").replace(/^profe\s+/i, ""));
   }
@@ -408,6 +422,58 @@
       }
     }
     return { entries: created, notes };
+  }
+  // Identidad de CONTENIDO de un bloque de horario (mge-v23): dos
+  // bloques son EL MISMO si coinciden en grado+sección+tanda+día+
+  // inicio+asignatura+maestra. El aula NO forma parte de la identidad
+  // (es opcional: un gemelo con aula y otro sin aula son el mismo
+  // bloque) y el fin tampoco (el mismo comienzo con otro fin sigue
+  // siendo la misma clase puesta dos veces). La marca «unavailable»
+  // («Hora libre») SÍ distingue: un marcador de no-disponibilidad no
+  // es una clase y jamás debe colapsar con ella.
+  function scheduleDupKey(e) {
+    return [e.grade, e.section, e.tanda, e.weekday, e.startMin, e.subject, e.teacherName, e.unavailable ? 1 : 0].join("|");
+  }
+  // Colapso de bloques duplicados por contenido (mge-v23): conserva
+  // UNA copia por identidad de contenido y devuelve las demás en
+  // `removed`. Determinista (el conservado depende SOLO del conjunto,
+  // no del orden de llegada) e idempotente (colapsar `kept` retira 0).
+  // Regla del conservado, en orden: (1) el que tenga aula escrita gana
+  // (es el más completo); (2) el que ya tenga uid — ya existe en la
+  // nube — gana sobre el recién acuñado en un equipo; (3) entre dos
+  // con uid, el lexicográficamente menor (estable entre equipos);
+  // (4) el de fin más tarde (el bloque más completo); (5) el id
+  // numérico menor (el más antiguo). Lo que NO es duplicado exacto no
+  // se toca: la misma asignatura en otra hora u otro día es una clase
+  // legítima distinta, y las ediciones manuales se respetan.
+  function collapseScheduleDuplicates(entries) {
+    const cmp = (a, b) => {
+      const ra = a.room && String(a.room).trim() ? 1 : 0;
+      const rb = b.room && String(b.room).trim() ? 1 : 0;
+      if (ra !== rb) return rb - ra;
+      const ua = a.uid ? String(a.uid) : "";
+      const ub = b.uid ? String(b.uid) : "";
+      if ((ua === "") !== (ub === "")) return ua === "" ? 1 : -1;
+      if (ua !== ub) return ua < ub ? -1 : 1;
+      if (a.endMin !== b.endMin) return b.endMin - a.endMin;
+      return (a.id ?? Number.MAX_SAFE_INTEGER) - (b.id ?? Number.MAX_SAFE_INTEGER);
+    };
+    const groups = new Map();
+    for (const e of entries) {
+      const k = scheduleDupKey(e);
+      const arr = groups.get(k);
+      if (arr) arr.push(e); else groups.set(k, [e]);
+    }
+    const keeperSet = new Set();
+    const removed = [];
+    for (const arr of groups.values()) {
+      if (arr.length === 1) { keeperSet.add(arr[0]); continue; }
+      const sorted = [...arr].sort(cmp);
+      keeperSet.add(sorted[0]);
+      for (let i = 1; i < sorted.length; i++) removed.push(sorted[i]);
+    }
+    const kept = entries.filter((e) => keeperSet.has(e));
+    return { kept, removed };
   }
   // Overrides de movimientos de matrícula (mge-v20): mapa key→
   // {date?, text?, deleted?} guardado como JSON en settings
@@ -2478,15 +2544,73 @@
       if (cloud.mode === "cloud" && cloud.sessionActiva) {
         try { await pullAll("Administradora", null, true); } catch { /* sin red: se sigue con la foto local */ }
       }
-      const ids = DB.tables.students.filter((s) => s.isExample === 1).map((s) => s.id);
-      if (ids.length > 0) {
-        for (const t of ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades"]) {
-          for (const r of [...DB.tables[t]]) if (ids.includes(r.studentId)) deleteRow(t, r.id);
+      // ── mge-v23: LA CARGA DEJA EXACTAMENTE LA LISTA DEL ARCHIVO ──
+      // Hasta v22 la carga solo retiraba a los estudiantes DE EJEMPLO
+      // (isExample === 1): su contrato suponía en silencio que antes
+      // de la carga la tabla solo contenía ejemplos. En un sistema ya
+      // real — o dañado, como tras el incidente del 2026-12-01 — los
+      // estudiantes reales preexistentes NO se retiraban y la lista
+      // nueva entraba AL LADO (127 nuevos + 52 supervivientes = 179,
+      // con parejas del mismo niño en la bandeja). Ahora:
+      // (1) se purga la cola de subida de todas las tablas que la
+      //     carga toca — como hace el vaciado — para que ninguna
+      //     operación encolada ANTES de la carga resucite después a
+      //     un estudiante retirado;
+      // (2) cada fila del archivo RECLAMA al estudiante real
+      //     preexistente que sea el mismo niño por la CLAVE DÉBIL
+      //     (nombre + grado + sección + tanda, SIN la fecha de
+      //     ingreso: la clave natural la incluye, y una copia con la
+      //     fecha ya completada a mano jamás compartiría clave ni uid
+      //     determinista con la fila del archivo). El reclamado se
+      //     CONSERVA — su identidad y sus hijos no se tocan — y se
+      //     actualiza con los datos del archivo, sin perder lo ya
+      //     completado que el archivo no traiga (su fecha de ingreso,
+      //     el teléfono de su tutor);
+      // (3) todo preexistente NO reclamado (ejemplos incluidos) se
+      //     retira con sus hijos y tumba sellada: tras la carga, el
+      //     sistema contiene EXACTAMENTE los estudiantes del archivo.
+      const LOAD_TABLES = new Set(["students", "attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades", "studentMaterials", "scheduleEntries", "crmProspects", "calendarEvents", "importRows", "teacherEnrollments", "historyLog", "reminderAcks"]);
+      for (const key of [...dirty]) {
+        const table = key.startsWith("del:") ? key.split(":")[1] : key.slice(0, key.indexOf(":"));
+        if (LOAD_TABLES.has(table)) dirty.delete(key);
+      }
+      const unclaimed = new Map(); // clave débil -> estudiantes reales preexistentes
+      for (const s of DB.tables.students) {
+        if (s.isExample === 1) continue; // los ejemplos nunca se reclaman: siempre se retiran
+        const k = studentWeakKey(s);
+        const arr = unclaimed.get(k);
+        if (arr) arr.push(s); else unclaimed.set(k, [s]);
+      }
+      // Al reclamar entre gemelos viejos manda el más completo (con
+      // fecha de ingreso primero) y luego el más reciente: es el que
+      // conserva los datos ya completados del niño.
+      for (const arr of unclaimed.values()) {
+        arr.sort((a, b) => ((b.entryDate ? 1 : 0) - (a.entryDate ? 1 : 0)) || ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || (a.id - b.id));
+      }
+      const claimedIds = new Set();
+      const pairs = args.rows.map((r) => {
+        const arr = unclaimed.get(studentWeakKey({ firstNames: r.firstNames, lastNames: r.lastNames, grade: r.grade, section: "A", tanda: r.tanda }));
+        let cand = null;
+        if (arr) {
+          while (arr.length > 0 && !cand) {
+            const c = arr.shift();
+            if (!claimedIds.has(c.id)) { claimedIds.add(c.id); cand = c; }
+          }
         }
-        for (const r of [...DB.tables.studentMaterials]) if (ids.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
-        // mge-v22: la carga inicial real es un acto expreso de la
-        // administradora: las tumbas de los ejemplos salen selladas.
-        for (const id of ids) deleteRow("students", id, { explicit: true });
+        return { r, cand };
+      });
+      const discardedIds = DB.tables.students.filter((s) => !claimedIds.has(s.id)).map((s) => s.id);
+      if (discardedIds.length > 0) {
+        // Los hijos caen ANTES que el estudiante (como en el vaciado:
+        // el docId de nube de varios hijos se nombra con el uid de su
+        // estudiante, y su tumba debe salir con el nombre correcto).
+        for (const t of ["attendance", "monthStatus", "payments", "paymentApplications", "moraPayments", "achievements", "grades"]) {
+          for (const r of [...DB.tables[t]]) if (discardedIds.includes(r.studentId)) deleteRow(t, r.id);
+        }
+        for (const r of [...DB.tables.studentMaterials]) if (discardedIds.includes(r.studentId)) deleteRow("studentMaterials", r.studentId);
+        // mge-v22/v23: la carga inicial real es un acto expreso de la
+        // administradora: las tumbas de los retirados salen selladas.
+        for (const id of discardedIds) deleteRow("students", id, { explicit: true });
       }
       // Arranque EN BLANCO (lote 2026-11-30): la carga real no hereda
       // NINGUNA actividad de la etapa de ejemplo — ni bloques de
@@ -2499,18 +2623,23 @@
       for (const t of ["scheduleEntries", "crmProspects", "calendarEvents", "importRows", "teacherEnrollments", "historyLog", "reminderAcks"]) {
         for (const r of [...DB.tables[t]]) deleteRow(t, r.id ?? r.studentId);
       }
-      for (const r of args.rows) {
-        const rowMissing = [...(!r.grade ? ["grade"] : []), ...(!r.entryDate ? ["entryDate"] : [])];
-        insertRow("students", {
+      for (const { r, cand } of pairs) {
+        // Lo completado que el archivo no trae se conserva: la fecha
+        // de ingreso y el teléfono del tutor del estudiante reclamado.
+        const entryDate = r.entryDate ?? cand?.entryDate ?? null;
+        const guardianPhone = r.guardianPhone?.trim() ? r.guardianPhone.trim() : (cand?.guardianPhone ?? null);
+        const rowMissing = [...(!r.grade ? ["grade"] : []), ...(!entryDate ? ["entryDate"] : [])];
+        const values = {
           firstNames: r.firstNames, lastNames: r.lastNames, sex: r.sex,
           level: ["Pre-Kínder", "Kínder", "Pre-Primero"].includes(r.grade) ? "Inicial" : "Primaria",
           grade: r.grade, section: "A", tanda: r.tanda, type: r.type,
-          entryDate: r.entryDate ?? null,
-          guardianPhone: r.guardianPhone?.trim() ? r.guardianPhone.trim() : null,
+          entryDate, guardianPhone,
           missing: JSON.stringify(rowMissing),
           status: r.type === "Transferido" || r.type === "Egresado" ? "historial" : "activo",
-          isExample: 0, createdAt: nowMs(),
-        });
+          isExample: 0,
+        };
+        if (cand) updateRow("students", cand.id, values);
+        else insertRow("students", { ...values, createdAt: nowMs() });
       }
       writeHistory(args.rows
         .filter((r) => r.type !== "Transferido" && r.type !== "Egresado" && !!r.entryDate)
@@ -3156,7 +3285,14 @@
         if (e.endMin <= e.startMin) throw new Error("Hay un bloque con la hora de fin antes de la de inicio.");
         assertWithinJornada(e.tanda, e.startMin, e.endMin);
       }
-      if (info.role === "Coordinadora" && args.entries.length < DB.tables.scheduleEntries.length) {
+      // mge-v23: la guarda de la coordinadora compara bloques
+      // DISTINTOS por contenido (collapseScheduleDuplicates): retirar
+      // gemelos exactos al reordenar no es «eliminar bloques» —
+      // ninguna clase real desaparece —, así que se comparan las
+      // identidades distintas de ambos lados.
+      if (info.role === "Coordinadora"
+        && collapseScheduleDuplicates(args.entries.map((e) => ({ ...e, unavailable: e.unavailable === 1 || e.unavailable === true }))).kept.length
+          < collapseScheduleDuplicates(DB.tables.scheduleEntries.map((e) => ({ ...e, unavailable: e.unavailable === 1 }))).kept.length) {
         throw new Error("Tu rol puede editar el horario, pero no eliminar bloques.");
       }
       for (const r of [...DB.tables.scheduleEntries]) deleteRow("scheduleEntries", r.id);
@@ -3182,15 +3318,40 @@
         if (s.status !== "activo") continue;
         groupMap.set(`${s.grade}|${s.section}|${s.tanda}`, { grade: s.grade, section: s.section, tanda: s.tanda });
       }
+      // mge-v23: PRIMER PASO — colapso de duplicados por contenido.
+      // El generador cuenta lo existente por filas: dos generaciones
+      // del mismo plan (dos equipos, o sobre bloques semilla) dejaban
+      // gemelos exactos conviviendo con identidades distintas y el
+      // generador jamás los reducía (solo inserta). Aquí cada gemelo
+      // sobrante se retira ANTES de planificar, y el plan se calcula
+      // sobre el horario ya limpio. El retiro va SELLADO
+      // ({ explicit: true }): es un acto de sistema derivado de la
+      // acción expresa de organizar de la administradora/directora/
+      // coordinadora — el mismo sello de la carga inicial y del
+      // vaciado —, y el blindaje S1–S7 queda intacto: protege
+      // estudiantes y maestras de tumbas ajenas, y aquí la tumba es
+      // propia, expresa y sobre bloques de horario.
+      const existingMapped = DB.tables.scheduleEntries.map((e) => ({
+        id: e.id, uid: e.uid ?? null,
+        grade: e.grade, section: e.section, tanda: e.tanda, weekday: e.weekday,
+        startMin: e.startMin, endMin: e.endMin, subject: e.subject,
+        teacherName: e.teacherName, room: e.room ?? null, unavailable: e.unavailable === 1,
+      }));
+      const collapse = collapseScheduleDuplicates(existingMapped);
+      for (const r of collapse.removed) deleteRow("scheduleEntries", r.id, { explicit: true });
+      if (collapse.removed.length > 0) {
+        writeHistory([{
+          studentName: "Horarios",
+          action: `Se retiraron ${collapse.removed.length} bloque(s) duplicado(s) del horario (mismo grupo, asignatura, día y hora)`,
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+        }]);
+      }
       const plan = planScheduleGeneration({
         teachers,
         groups: [...groupMap.values()],
         jornada: parseJornada(getSettingsMap()["jornada"]),
-        existing: DB.tables.scheduleEntries.map((e) => ({
-          grade: e.grade, section: e.section, tanda: e.tanda, weekday: e.weekday,
-          startMin: e.startMin, endMin: e.endMin, subject: e.subject,
-          teacherName: e.teacherName, room: e.room ?? null, unavailable: e.unavailable === 1,
-        })),
+        existing: collapse.kept,
       });
       for (const e of plan.entries) {
         insertRow("scheduleEntries", {
@@ -3206,10 +3367,12 @@
           fromGroup: null, toGroup: null,
           roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
         }]);
+      }
+      if (plan.entries.length > 0 || collapse.removed.length > 0) {
         scheduleSave();
         schedulePush();
       }
-      return { created: plan.entries.length, notes: plan.notes };
+      return { created: plan.entries.length, duplicatesRemoved: collapse.removed.length, notes: plan.notes };
     },
 
     // ---------- Calendario ----------
@@ -4490,6 +4653,112 @@
     }
     return fields;
   }
+  // ── PASADA CORRECTIVA DE GEMELOS DE CARGA (mge-v23) ─────────────
+  // La deduplicación por contenido agrupa por la CLAVE NATURAL, que
+  // incluye la fecha de ingreso: dos filas del MISMO niño — la de la
+  // lista oficial (fecha en blanco) y una copia anterior con la fecha
+  // ya completada a mano — jamás comparten grupo. Y dos filas locales
+  // que comparten uid (la carga insertó la fila nueva AL LADO de la
+  // vieja con la misma identidad determinista, el 179 = 127 + 52 del
+  // 2026-12-01) tampoco pasan por la fusión al bajar: son «el mismo
+  // documento» para el motor. Esta pasada agrupa por la CLAVE DÉBIL
+  // (sin fecha) y por uid compartido, y funde cada grupo en UNA fila:
+  // manda la fila de la carga (la más reciente), enriquecida ANTES de
+  // colapsar con lo completado que le falte (fecha de ingreso,
+  // teléfono del tutor) tomado de las copias, y los hijos se
+  // re-apuntan con la maquinaria de siempre (collapseStudentCopies:
+  // alias de uid persistido; empalme solo local, sin tumba, cuando el
+  // perdedor comparte el uid del conservado).
+  // Convivencia con el blindaje S1–S7: S3 ya permite el colapso entre
+  // filas del mismo registro; aquí el grupo es el mismo NIÑO real por
+  // nombre+grupo — identidad de contenido del niño, no de la fila — y
+  // la fusión no nace de obedecer una sincronización ajena sino de la
+  // pasada de la propia Administradora al entrar, con las tumbas de la
+  // deduplicación de siempre para los perdedores de uid distinto. El
+  // blindaje queda intacto. Idempotente: sin gemelos no toca nada, y
+  // corre en cada entrada de la Administradora hasta quedar limpio.
+  function fuseStudentTwins() {
+    if (!DB) return 0;
+    // ELEGIBILIDAD (blindaje de la propia pasada): la maquinaria de
+    // fusión direcciona por el id local numérico — los hijos cuelgan
+    // de él y el retiro también. Una fila sin id válido (recién
+    // materializada de la nube en ESTA misma entrada: en la ventana
+    // de la sincronización de entrada hay filas que aún traen el id
+    // en null) o con el id repetido en otra fila no puede fundirse
+    // sin ambigüedad: se deja intacta y la fusión, si aplica, ocurre
+    // en una entrada posterior, cuando ya tenga su id. Sin esta
+    // guarda, un conjunto de filas aún sin id se agruparía como si
+    // fueran «el mismo» registro y la pasada fundiría estudiantes
+    // reales distintos (lo cazó el arnés reset-dirty-wm: los 34
+    // estudiantes de la nube no deben fundirse jamás entre sí).
+    const all = DB.tables.students.filter((s) => s.isExample !== 1);
+    const idCount = new Map();
+    for (const r of all) {
+      if (Number.isInteger(r.id) && r.id > 0) idCount.set(r.id, (idCount.get(r.id) ?? 0) + 1);
+    }
+    const rows = all.filter((r) => Number.isInteger(r.id) && r.id > 0 && idCount.get(r.id) === 1);
+    if (rows.length < 2) return 0;
+    // Unión de conjuntos sobre la POSICIÓN de la fila (la identidad
+    // del objeto), nunca sobre un campo que pueda venir vacío o
+    // repetido: mismo uid o misma clave débil = mismo niño.
+    const parent = new Map(rows.map((r, i) => [i, i]));
+    const find = (x) => {
+      let root = x;
+      while (parent.get(root) !== root) root = parent.get(root);
+      let cur = x;
+      while (parent.get(cur) !== root) { const nxt = parent.get(cur); parent.set(cur, root); cur = nxt; }
+      return root;
+    };
+    const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+    const byWeak = new Map();
+    const byUid = new Map();
+    rows.forEach((r, i) => {
+      const wk = studentWeakKey(r);
+      if (byWeak.has(wk)) union(byWeak.get(wk), i); else byWeak.set(wk, i);
+      if (r.uid) { if (byUid.has(r.uid)) union(byUid.get(r.uid), i); else byUid.set(r.uid, i); }
+    });
+    const groups = new Map();
+    rows.forEach((r, i) => {
+      const root = find(i);
+      const arr = groups.get(root);
+      if (arr) arr.push(r); else groups.set(root, [r]);
+    });
+    const twinGroups = [...groups.values()].filter((g) => g.length > 1);
+    if (twinGroups.length === 0) return 0;
+    const ctx = makeDedupContext("students");
+    let fused = 0;
+    for (const group of twinGroups) {
+      // Conservado: la fila de la carga (createdAt más reciente);
+      // desempates deterministas: updatedAt más reciente, id menor.
+      const sorted = [...group].sort((a, b) => ((b.createdAt ?? 0) - (a.createdAt ?? 0)) || ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || (a.id - b.id));
+      const keeper = sorted[0];
+      // Enriquecer ANTES de colapsar: lo completado que la fila de la
+      // carga no trae y una copia sí (fecha de ingreso, teléfono).
+      const patch = {};
+      if (!keeper.entryDate) {
+        const src = sorted.find((s) => s !== keeper && !!s.entryDate);
+        if (src) patch.entryDate = src.entryDate;
+      }
+      if (!keeper.guardianPhone) {
+        const src = sorted.find((s) => s !== keeper && !!s.guardianPhone);
+        if (src) patch.guardianPhone = src.guardianPhone;
+      }
+      if (Object.keys(patch).length > 0) {
+        if (patch.entryDate) {
+          patch.missing = JSON.stringify(parseArr(keeper.missing).filter((f) => f !== "entryDate"));
+        }
+        updateRow("students", keeper.id, patch);
+      }
+      for (const loser of sorted.slice(1)) {
+        const sameUid = loser.uid != null && keeper.uid != null && loser.uid === keeper.uid;
+        collapseStudentCopies(loser, keeper, true, ctx, sameUid);
+        fused += 1;
+      }
+      markDirty("students", keeper.id);
+    }
+    if (fused > 0) noteShield("fusedStudentTwins", `${fused} gemelo(s) de estudiantes fundidos en la entrada`);
+    return fused;
+  }
   function sweepOrphanChildren() {
     if (!DB) return 0;
     const ids = new Set(DB.tables.students.map((s) => s.id));
@@ -5709,6 +5978,18 @@
         }
         void pushDirty();
       } catch { /* la migración se reintenta en la próxima entrada */ }
+      // PASADA CORRECTIVA DE GEMELOS DE CARGA (mge-v23): los gemelos
+      // que la deduplicación por clave natural no puede ver (fecha de
+      // ingreso completada en una copia, o dos filas locales con el
+      // mismo uid tras una carga sobre un sistema dañado) se funden
+      // aquí, en cada entrada de la Administradora, hasta quedar en
+      // cero. Sin gemelos es un no-op barato sobre la tabla local.
+      try {
+        if (role === "Administradora") {
+          const fused = fuseStudentTwins();
+          if (fused > 0) { scheduleSave(); void pushDirty(); }
+        }
+      } catch { /* la pasada se reintenta en la próxima entrada */ }
       // LIMPIEZA DE HUÉRFANOS (mge-v21): tras la bajada completa y la
       // deduplicación, la tabla de estudiantes de este equipo ya es
       // la foto fiel — todo registro hijo sin estudiante dueño (los
