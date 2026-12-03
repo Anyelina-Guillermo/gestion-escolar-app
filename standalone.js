@@ -488,6 +488,60 @@
     const kept = entries.filter((e) => keeperSet.has(e));
     return { kept, removed };
   }
+  // Resolución de la maestra de un bloque contra las fichas VIVAS
+  // (mge-v27): los bloques guardan solo el NOMBRE de su maestra (ningún
+  // motor guarda un uid de maestra en el bloque), así que la resolución
+  // es por nombre normalizado: sin mayúsculas ni acentos, sin el trato
+  // («Profe», «Sor», «Maestra»…) y con coincidencia por palabras — el
+  // nombre corto de la ficha («Profe Paola») y el nombre completo del
+  // bloque («Yolanda Paola Santos») son la MISMA persona si las palabras
+  // del uno están todas en el otro. Sin coincidencia, el bloque es
+  // HUÉRFANO: su maestra ya no tiene ficha.
+  function teacherNameTokens(name) {
+    const HONORIFICS = new Set(["profe", "profesor", "profesora", "maestra", "maestro", "sor", "senor", "senora", "senorita", "lic", "licenciado", "licenciada", "dr", "dra"]);
+    return String(name ?? "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[̀-ͯ]/g, "")
+      .split(/[^a-zñ0-9]+/)
+      .filter((w) => w.length > 0 && !HONORIFICS.has(w));
+  }
+  function teacherNamesMatch(a, b) {
+    const ta = teacherNameTokens(a);
+    const tb = teacherNameTokens(b);
+    if (ta.length === 0 || tb.length === 0) return false;
+    const sa = new Set(ta);
+    const sb = new Set(tb);
+    const subset = (x, y) => [...x].every((t) => y.has(t));
+    return subset(sa, sb) || subset(sb, sa);
+  }
+  // Parte los bloques en VIVOS y HUÉRFANOS (mge-v27): un bloque es
+  // huérfano si el nombre de su maestra no resuelve contra NINGUNA ficha
+  // viva. Los bloques sin nombre de maestra (marcadores sin titular) se
+  // conservan: no se puede atribuir su orfandad a nadie. `orphanNames`
+  // trae cada nombre huérfano una sola vez, en orden de aparición, para
+  // el aviso «Se retiraron N bloque(s) de maestras que ya no están: …».
+  function partitionOrphanBlocks(entries, teacherNames) {
+    const kept = [];
+    const orphans = [];
+    const orphanNames = [];
+    for (const e of entries) {
+      const tn = String(e.teacherName ?? "").trim();
+      if (!tn || teacherNames.some((n) => teacherNamesMatch(tn, n))) { kept.push(e); continue; }
+      orphans.push(e);
+      if (!orphanNames.includes(tn)) orphanNames.push(tn);
+    }
+    return { kept, orphans, orphanNames };
+  }
+  // ¿Esta cuenta tiene ficha de maestra VIVA vinculada? (mge-v27): por
+  // el userId guardado en la ficha, o — si la ficha aún espera cuenta —
+  // por coincidencia de nombre normalizado con la cuenta. Sin ninguna de
+  // las dos, la cuenta de Maestra no ve estudiantes y «Roles y personal»
+  // lo avisa en su tarjeta hasta que se cree o se enlace su ficha.
+  function userHasLiveTeacher(teachers, user) {
+    return teachers.some((t) => t.userId === user.id)
+      || teachers.some((t) => t.userId == null && teacherNamesMatch(t.name, user.name));
+  }
   // Overrides de movimientos de matrícula (mge-v20): mapa key→
   // {date?, text?, deleted?} guardado como JSON en settings
   // («movement_overrides»), sincronizado como cualquier ajuste.
@@ -2352,7 +2406,7 @@
         } catch { payload = {}; }
         return { id: r.id, payload, missing: parseArr(r.missing), source: r.source ?? null, status: r.status };
       }),
-      users: userRows ? userRows.map((u) => ({ id: u.id, name: u.name, username: u.username, roles: parseArr(u.roles), mustChangePassword: u.mustChangePassword === 1 })) : null,
+      users: userRows ? userRows.map((u) => ({ id: u.id, name: u.name, username: u.username, roles: parseArr(u.roles), mustChangePassword: u.mustChangePassword === 1, teacherLinked: userHasLiveTeacher(DB.tables.teachers, u) })) : null,
       loginAlerts: failedRows ? failedRows.map((f) => {
         const acct = (allUserRows ?? []).find((u) => u.username === f.username);
         return {
@@ -3445,11 +3499,27 @@
           roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
         }]);
       }
+      // mge-v27: PASO DE HUÉRFANOS — un bloque cuya maestra ya NO tiene
+      // ficha viva en Maestros se RETIRA antes de planificar (con tumba
+      // sellada explicit, como el colapso): no cuenta carga, no genera
+      // conflictos y el plan se reconstruye SOLO desde las fichas vivas
+      // (los huecos que deja el huérfano los vuelve a generar el
+      // planificador con la maestra que hoy cubre el grupo).
+      const orphanPart = partitionOrphanBlocks(collapse.kept, teachers.map((t) => t.name));
+      for (const r of orphanPart.orphans) deleteRow("scheduleEntries", r.id, { explicit: true });
+      if (orphanPart.orphans.length > 0) {
+        writeHistory([{
+          studentName: "Horarios",
+          action: `Se retiraron ${orphanPart.orphans.length} bloque(s) de maestras que ya no están: ${orphanPart.orphanNames.join(", ")}`,
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+        }]);
+      }
       const plan = planScheduleGeneration({
         teachers,
         groups: [...groupMap.values()],
         jornada: parseJornada(getSettingsMap()["jornada"]),
-        existing: collapse.kept,
+        existing: orphanPart.kept,
       });
       for (const e of plan.entries) {
         insertRow("scheduleEntries", {
@@ -3466,11 +3536,11 @@
           roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
         }]);
       }
-      if (plan.entries.length > 0 || collapse.removed.length > 0) {
+      if (plan.entries.length > 0 || collapse.removed.length > 0 || orphanPart.orphans.length > 0) {
         scheduleSave();
         schedulePush();
       }
-      return { created: plan.entries.length, duplicatesRemoved: collapse.removed.length, notes: plan.notes };
+      return { created: plan.entries.length, duplicatesRemoved: collapse.removed.length, orphansRemoved: orphanPart.orphans.length, orphanNames: orphanPart.orphanNames, notes: plan.notes };
     },
 
     // ---------- Calendario ----------
@@ -4076,7 +4146,14 @@
       roles: JSON.stringify(data.roles ?? []),
       status: data.estado ?? "pendiente",
       teacherPick: data.teacherPick ?? null,
-      mustChangePassword: data.mustChangePassword ? 1 : 0,
+      // mge-v27 (sin bucles): si ESTE equipo ya resolvió el cambio
+      // forzado DESPUÉS de la última escritura del perfil (su fila es
+      // más reciente que el perfil), una bajada vieja del perfil no
+      // puede resucitar el «debe cambiar su contraseña»: gana el
+      // cambio más reciente, como en todo lo demás.
+      mustChangePassword: row && row.mustChangePassword !== 1 && (row.updatedAt ?? 0) > (data.updatedAt ?? 0)
+        ? 0
+        : (data.mustChangePassword ? 1 : 0),
       createdAt: data.createdAt ?? nowMs(),
       passwordHash: row?.passwordHash ?? "", salt: row?.salt ?? "",
     };
@@ -4800,10 +4877,11 @@
   // filas del mismo registro; aquí el grupo es el mismo NIÑO real por
   // nombre+grupo — identidad de contenido del niño, no de la fila — y
   // la fusión no nace de obedecer una sincronización ajena sino de la
-  // pasada de la propia Administradora al entrar, con las tumbas de la
+  // pasada de la propia app al entrar, con las tumbas de la
   // deduplicación de siempre para los perdedores de uid distinto. El
   // blindaje queda intacto. Idempotente: sin gemelos no toca nada, y
-  // corre en cada entrada de la Administradora hasta quedar limpio.
+  // corre en cada entrada hasta quedar limpio (mge-v27: con CUALQUIER
+  // rol, no solo la Administradora).
   function fuseStudentTwins() {
     if (!DB) return 0;
     // ELEGIBILIDAD (blindaje de la propia pasada): la maquinaria de
@@ -4907,8 +4985,8 @@
   // patrón y no renace: crearla a mano exigiría escribir ese título
   // con una categoría inválida, algo que el formulario no permite.
   // Guarda de elegibilidad = la de v23: solo filas con id local
-  // válido y único. Idempotente; corre en cada entrada de la
-  // Administradora hasta quedar en cero.
+  // válido y único. Idempotente; corre en cada entrada hasta quedar
+  // en cero (mge-v27: con cualquier rol).
   function eventContentKey(e) {
     return [
       String(e.title ?? "").trim().replace(/\s+/g, " "),
@@ -4995,6 +5073,76 @@
       }
     }
     if (removed > 0) noteShield("fusedEventTwins", `${removed} actividad(es) duplicada(s)/espuria(s) retiradas en la entrada`);
+    return removed;
+  }
+  // ── PASADA CORRECTIVA DE GEMELOS DE BLOQUES (mge-v27) ──────────
+  // Los bloques del horario eran la ÚNICA tabla que la fusión de
+  // entrada no cubría: cada equipo que sembraba (o restauraba) el
+  // horario creaba los mismos bloques con uid aleatorio distinto y al
+  // sincronizar convivían DOS (o más) veces en la misma celda — la
+  // carga de una maestra salía imposible (67,2 h) y los conflictos se
+  // contaban por miles (verificado en vivo 2026-12-03). Esta pasada,
+  // hermana de fuseStudentTwins/fuseEventTwins, agrupa por uid
+  // compartido y por la identidad de contenido de la v23
+  // (scheduleDupKey: grado+sección+tanda+día+inicio+asignatura+
+  // maestra+marca) y funde cada grupo en UN bloque con la regla del
+  // conservado del colapso v23 (collapseScheduleDuplicates). La copia
+  // que comparte el uid de la conservada es el mismo documento de la
+  // nube: empalme solo local, sin tumba; la de uid distinto se retira
+  // con deleteRow (tumba). Guarda de elegibilidad = la de v23/v24:
+  // solo filas con id local válido y único. Idempotente; desde v27
+  // corre en la entrada de CUALQUIER rol, como las demás fusiones.
+  function fuseScheduleTwins() {
+    if (!DB) return 0;
+    const all = DB.tables.scheduleEntries;
+    const idCount = new Map();
+    for (const r of all) {
+      if (Number.isInteger(r.id) && r.id > 0) idCount.set(r.id, (idCount.get(r.id) ?? 0) + 1);
+    }
+    const rows = all.filter((r) => Number.isInteger(r.id) && r.id > 0 && idCount.get(r.id) === 1);
+    if (rows.length < 2) return 0;
+    const parent = new Map(rows.map((r, i) => [i, i]));
+    const find = (x) => {
+      let root = x;
+      while (parent.get(root) !== root) root = parent.get(root);
+      let cur = x;
+      while (parent.get(cur) !== root) { const nxt = parent.get(cur); parent.set(cur, root); cur = nxt; }
+      return root;
+    };
+    const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+    const byKey = new Map();
+    const byUid = new Map();
+    rows.forEach((r, i) => {
+      const k = scheduleDupKey(r);
+      if (byKey.has(k)) union(byKey.get(k), i); else byKey.set(k, i);
+      if (r.uid) { if (byUid.has(r.uid)) union(byUid.get(r.uid), i); else byUid.set(r.uid, i); }
+    });
+    const groups = new Map();
+    rows.forEach((r, i) => {
+      const root = find(i);
+      const arr = groups.get(root);
+      if (arr) arr.push(r); else groups.set(root, [r]);
+    });
+    let removed = 0;
+    for (const group of [...groups.values()].filter((g) => g.length > 1)) {
+      // Conservado: la regla determinista del colapso v23 sobre el grupo.
+      const { kept } = collapseScheduleDuplicates(group);
+      const keeper = kept[0];
+      if (!keeper) continue;
+      for (const loser of group) {
+        if (loser === keeper) continue;
+        const sameUid = loser.uid != null && keeper.uid != null && loser.uid === keeper.uid;
+        if (sameUid) {
+          const i = DB.tables.scheduleEntries.indexOf(loser);
+          if (i !== -1) DB.tables.scheduleEntries.splice(i, 1);
+        } else {
+          deleteRow("scheduleEntries", loser.id);
+        }
+        removed += 1;
+      }
+      markDirty("scheduleEntries", keeper.id);
+    }
+    if (removed > 0) noteShield("fusedScheduleTwins", `${removed} bloque(s) gemelo(s) del horario fundidos en la entrada`);
     return removed;
   }
   function sweepOrphanChildren() {
@@ -6220,25 +6368,36 @@
       // que la deduplicación por clave natural no puede ver (fecha de
       // ingreso completada en una copia, o dos filas locales con el
       // mismo uid tras una carga sobre un sistema dañado) se funden
-      // aquí, en cada entrada de la Administradora, hasta quedar en
-      // cero. Sin gemelos es un no-op barato sobre la tabla local.
+      // aquí, hasta quedar en cero. Sin gemelos es un no-op barato
+      // sobre la tabla local.
+      // mge-v27: corre tras la bajada inicial en CUALQUIER sesión y
+      // con CUALQUIER rol — antes solo corría para la Administradora y
+      // la primera maestra o coordinadora que estrenaba un equipo veía
+      // los datos duplicados (Matrícula 253, eventos ×2) hasta que la
+      // Administradora entraba en ese mismo equipo.
       try {
-        if (role === "Administradora") {
-          const fused = fuseStudentTwins();
-          if (fused > 0) { scheduleSave(); void pushDirty(); }
-        }
+        const fused = fuseStudentTwins();
+        if (fused > 0) { scheduleSave(); void pushDirty(); }
       } catch { /* la pasada se reintenta en la próxima entrada */ }
       // PASADA CORRECTIVA DE GEMELOS DE ACTIVIDADES (mge-v24): las
       // actividades sembradas/restauradas en dos equipos convivían
       // duplicadas en el Calendario y los recordatorios; se funden
-      // aquí, en cada entrada de la Administradora, hasta quedar en
-      // cero (y la espuria «Próximos» se retira). Sin duplicados es
-      // un no-op barato sobre la tabla local.
+      // aquí, hasta quedar en cero (y la espuria «Próximos» se
+      // retira). Sin duplicados es un no-op barato sobre la tabla
+      // local. mge-v27: también con cualquier rol, como la de arriba.
       try {
-        if (role === "Administradora") {
-          const fusedEv = fuseEventTwins();
-          if (fusedEv > 0) { scheduleSave(); void pushDirty(); }
-        }
+        const fusedEv = fuseEventTwins();
+        if (fusedEv > 0) { scheduleSave(); void pushDirty(); }
+      } catch { /* la pasada se reintenta en la próxima entrada */ }
+      // PASADA CORRECTIVA DE GEMELOS DE BLOQUES (mge-v27): la fusión
+      // de entrada cubre por fin también el horario — los bloques
+      // gemelos por contenido (scheduleDupKey) se funden tras la
+      // bajada inicial con cualquier rol, para que ningún equipo
+      // estrene con bloques repetidos en la misma celda ni cargas
+      // imposibles.
+      try {
+        const fusedSched = fuseScheduleTwins();
+        if (fusedSched > 0) { scheduleSave(); void pushDirty(); }
       } catch { /* la pasada se reintenta en la próxima entrada */ }
       // LIMPIEZA DE HUÉRFANOS (mge-v21): tras la bajada completa y la
       // deduplicación, la tabla de estudiantes de este equipo ya es
@@ -6584,6 +6743,12 @@
     // P2: canje de UN código — entra directo a crear la contraseña nueva
     // obligatoria. Los intentos fallidos cuentan para el mismo freno B4
     // y generan la misma alerta; el código usado queda anulado.
+    // mge-v27: ABRIR la ventanilla de recuperación no llama a nada (es
+    // solo interfaz) y un canje FALLIDO o abandonado deja CERO efectos
+    // sobre la cuenta: ni la contraseña, ni mustChangePassword, ni el
+    // estado cambian — la contraseña solo cambia tras un canje EXITOSO
+    // y al guardar la nueva. Nadie cae en «provisional» por tocar esta
+    // pantalla.
     redeemRecoveryCode: async (args) => {
       await cloud.ready;
       ensureSeed();
@@ -6789,6 +6954,12 @@
             }, { merge: true });
           } catch { /* sin provisional vigente o sin red: la clave de este equipo ya quedó puesta */ }
           updateRow("users", info.user.id, { passwordHash: hash, salt, mustChangePassword: 0 });
+          // mge-v27 (sin bucles): el perfil de la nube también queda
+          // SIN cambio forzado en el acto. Sin esta escritura, la
+          // próxima bajada del perfil volvía a poner mustChangePassword
+          // en 1 sobre este equipo y la app obligaba a cambiar la
+          // contraseña una y otra vez en la misma entrada.
+          if (info.user.uid) { try { await writeProfile(info.user.uid, { mustChangePassword: false, updatedAt: nowMs() }); } catch { /* la clave de este equipo ya quedó puesta */ } }
           // R-1: la clave nueva queda como CANJE «app» (direccionado por
           // la huella de la propia clave): permite entrar con ella
           // desde otro equipo sin leer «credenciales». El canje «app»
@@ -6911,7 +7082,11 @@
           throw new Error("No se pudo guardar la aprobación en la nube (revisa tu conexión). La solicitud sigue pendiente: inténtalo de nuevo con internet.");
         }
       }
-      return ok;
+      // mge-v27: la respuesta dice si la cuenta aprobada como Maestra
+      // quedó con ficha viva vinculada — si no, «Roles y personal»
+      // avisa en el acto en vez de dejarla muda viendo 0 estudiantes.
+      const teacherLinked = args.role === "Maestra" ? userHasLiveTeacher(DB.tables.teachers, target) : null;
+      return { ok: true, teacherLinked };
     },
     rejectRegistration: async (args) => {
       const info = requireSession(args.token);
@@ -6934,6 +7109,70 @@
       }
       for (const s of [...DB.tables.sessions]) if (s.userId === args.userId) deleteRow("sessions", s.id);
       deleteRow("users", args.userId);
+      return ok;
+    },
+    // mge-v27 (espejo del servidor): crea la ficha de Maestros de una
+    // cuenta activa con rol Maestra que quedó SIN ficha vinculada —
+    // con los datos de su registro si aún están guardados; si no, con
+    // su nombre y sin asignaciones, para completarlas en Maestros. Si
+    // ya hay una ficha libre con su nombre, la vincula.
+    createTeacherForUser: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa cuenta ya no existe.");
+      if (target.status !== "activa" || !parseArr(target.roles).includes("Maestra")) {
+        throw new Error("Esa cuenta no es una maestra activa: no necesita ficha.");
+      }
+      requireCloudForAccount(target, "la creación de su ficha");
+      if (userHasLiveTeacher(DB.tables.teachers, target)) {
+        throw new Error("Esa cuenta ya tiene su ficha de maestra vinculada.");
+      }
+      const teacherId = attachTeacherRecord(target, parseTeacherPick(target.teacherPick));
+      const teacherRec = findRow("teachers", teacherId);
+      if (cloud.mode === "cloud" && target.uid) {
+        try { await writeProfile(target.uid, { ...profileScopeFields(teacherRec), updatedAt: nowMs() }); } catch { /* la ficha local ya quedó creada */ }
+        if (teacherRec) void pushDirty();
+      }
+      writeHistory([{
+        studentName: target.name, action: "Ficha de maestra creada desde su cuenta (no tenía ficha vinculada)",
+        fromGroup: null, toGroup: teacherRec ? teacherRec.name : null,
+        roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+      }]);
+      scheduleSave();
+      return { teacherId };
+    },
+    // mge-v27 (espejo del servidor): enlaza una cuenta de Maestra sin
+    // ficha a una ficha EXISTENTE libre, desde el aviso de su tarjeta.
+    linkUserTeacher: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora"]);
+      const target = findRow("users", args.userId);
+      if (!target) throw new Error("Esa cuenta ya no existe.");
+      if (target.status !== "activa" || !parseArr(target.roles).includes("Maestra")) {
+        throw new Error("Esa cuenta no es una maestra activa: no se puede enlazar a una ficha.");
+      }
+      const teacher = findRow("teachers", args.teacherId);
+      if (!teacher) throw new Error("Esa ficha de maestra ya no existe.");
+      if (teacher.userId != null && teacher.userId !== target.id) {
+        throw new Error("Esa ficha ya está vinculada a otra cuenta.");
+      }
+      const mine = teacherRecordForUser(args.userId);
+      if (mine && mine.id !== teacher.id) {
+        throw new Error("Esa cuenta ya tiene otra ficha vinculada.");
+      }
+      requireCloudForAccount(target, "el enlace de su ficha");
+      updateRow("teachers", teacher.id, { userId: target.id });
+      if (cloud.mode === "cloud" && target.uid) {
+        try { await writeProfile(target.uid, { ...profileScopeFields(teacher), updatedAt: nowMs() }); } catch { /* el enlace local ya quedó hecho */ }
+        void pushDirty();
+      }
+      writeHistory([{
+        studentName: target.name, action: "Cuenta enlazada a su ficha de maestra existente",
+        fromGroup: null, toGroup: teacher.name,
+        roleName: `${info.role} · ${info.user.name}`, date: todayISO(),
+      }]);
+      scheduleSave();
       return ok;
     },
     updateUserRoles: async (args) => {
