@@ -167,6 +167,17 @@
       .sort((a, b) => (a.start - b.start) || (a.end - b.end))
       .map((b) => ({ start: b.start, end: b.end, label: b.label }));
   }
+  // ---------- Salida del centro (mge-v26): UNA SOLA regla, compartida ----------
+  // Espejo de client/src/lib.ts y del servidor: un estudiante cuyo
+  // TIPO VIGENTE es Transferido, Abandonado o Egresado está FUERA del
+  // centro a todos los efectos, derivado SIEMPRE de su tipo actual —
+  // nunca del `status` guardado, que es solo su reflejo. Si tipo y
+  // status se desincronizan (una edición vieja, una fusión entre
+  // equipos), manda el TIPO.
+  const OUT_OF_CENTER_TYPES = ["Transferido", "Abandonado", "Egresado"];
+  function isOutOfCenterType(type) { return OUT_OF_CENTER_TYPES.includes(type); }
+  // Estado EFECTIVO de un estudiante: el que deriva de su tipo vigente.
+  function effectiveStudentStatus(s) { return isOutOfCenterType(s.type) ? "historial" : s.status; }
   // Estudiantes de una maestra (pura, espejo de lib.ts): la de aula,
   // los suyos por titularidad (teacherName derivado); la especial, el
   // cruce grados×tandas de su ficha (con sus secciones, si las tiene).
@@ -176,7 +187,9 @@
     const tandas = Array.isArray(t.tandas) ? t.tandas : [];
     const sections = Array.isArray(t.sections) ? t.sections : [];
     return students.filter((s) => {
-      if (!s || s.status !== "activo") return false;
+      // mge-v26: cuenta solo quien está DENTRO del centro según su
+      // tipo vigente (la regla única de salida), no el status guardado.
+      if (!s || effectiveStudentStatus(s) !== "activo") return false;
       if (t.kind === "especial") {
         return grades.includes(s.grade) && tandas.includes(s.tanda)
           && (sections.length === 0 || sections.includes(s.section));
@@ -1916,7 +1929,14 @@
       || String(a.firstNames).localeCompare(String(b.firstNames), "es")
       || String(a.grade).localeCompare(String(b.grade), "es")
       || String(a.tanda).localeCompare(String(b.tanda), "es")
-      || String(a.section).localeCompare(String(b.section), "es"));
+      || String(a.section).localeCompare(String(b.section), "es"))
+      // mge-v26 (espejo del servidor): el estado EFECTIVO se deriva del
+      // TIPO vigente (la regla única de salida) antes de CUALQUIER
+      // derivación de esta carga — la copia lleva el status corregido
+      // sin tocar la fila guardada: un Transferido/Abandonado/Egresado
+      // queda fuera en Matrícula, vigencia, conteos y la lista aunque
+      // su status guardado haya quedado desincronizado.
+      .map((s) => ({ ...s, status: effectiveStudentStatus(s) }));
     const activeStudents = allStudents.filter((s) => s.status === "activo");
     const isNewType = (t) => t === "Nuevo";
     const isReType = (t) => t === "Reinscrito" || t === "Promovido";
@@ -1936,7 +1956,7 @@
     // Matrícula por vigencia: derivada de entryDate + historyLog (igual que el servidor).
     const allHistRows = [...DB.tables.historyLog].sort((a, b) => (a.date === b.date ? a.id - b.id : a.date < b.date ? -1 : 1));
     const ENTRY_ACTIONS = new Set(["Inscrito", "Reinscrito", "Pasa a reinscrito (nuevo año)"]);
-    const EXIT_ACTIONS = new Set(["Transferido", "Egresado", "Promovido a egresado", "Promovido"]);
+    const EXIT_ACTIONS = new Set(["Transferido", "Abandonado", "Egresado", "Promovido a egresado", "Promovido"]);
     const nameKey = (s) => `${s.firstNames} ${s.lastNames}`;
     const movsByStudent = new Map();
     const studentByName = new Map();
@@ -2010,7 +2030,9 @@
     const entryText = (sex, reason) => (sex === "M" ? `Ingresó 1 niño (${reason})` : `Ingresó 1 niña (${reason === "Inscrito" ? "Inscrita" : "Reinscrita"})`);
     const exitText = (sex, action) => action === "Transferido"
       ? (sex === "M" ? "Salió 1 niño (Transferido de centro)" : "Salió 1 niña (Transferida de centro)")
-      : (sex === "M" ? "Salió 1 niño (Egresado)" : "Salió 1 niña (Egresada)");
+      : action === "Abandonado"
+        ? (sex === "M" ? "Salió 1 niño (Abandonó el centro)" : "Salió 1 niña (Abandonó el centro)")
+        : (sex === "M" ? "Salió 1 niño (Egresado)" : "Salió 1 niña (Egresada)");
     const promovidoText = (sex, to) => `Salió 1 ${sex === "M" ? "niño" : "niña"} (Promovid${sex === "M" ? "o" : "a"}${to ? ` a ${to.grade}` : ""})`;
     const cambioText = (sex, delta) => `${delta === 1 ? "Ingresó" : "Salió"} 1 ${sex === "M" ? "niño" : "niña"} (Cambio de grupo)`;
     let enrollmentHistory = null;
@@ -2067,7 +2089,7 @@
             const key = `hist:${h.id}:${gSuffix}`;
             if (ENTRY_ACTIONS.has(h.action)) {
               if (sameGroup(to, G)) raw.push({ key, date: h.date, sex, delta: 1, text: entryText(sex, h.action === "Inscrito" ? "Inscrito" : "Reinscrito"), ord: ord++ });
-            } else if (h.action === "Transferido" || h.action === "Egresado" || h.action === "Promovido a egresado") {
+            } else if (h.action === "Transferido" || h.action === "Abandonado" || h.action === "Egresado" || h.action === "Promovido a egresado") {
               if (sameGroup(from, G)) raw.push({ key, date: h.date, sex, delta: -1, text: exitText(sex, h.action), ord: ord++ });
             } else if (h.action === "Promovido") {
               if (sameGroup(from, G)) raw.push({ key, date: h.date, sex, delta: -1, text: promovidoText(sex, to), ord: ord++ });
@@ -2419,31 +2441,60 @@
         if (old?.entryDate) values.entryDate = old.entryDate;
         let status;
         if (old && args.type !== old.type) {
-          status = args.type === "Transferido" || args.type === "Egresado" ? "historial" : "activo";
+          status = isOutOfCenterType(args.type) ? "historial" : "activo";
         }
+        // mge-v26 (ampliación) — LA FOTO DEL «ANTES»: updateRow muta la
+        // fila EN SITIO y «old» es esa misma fila, así que tras guardar,
+        // old.type ya decía el tipo NUEVO y la condición «el tipo
+        // cambió» daba falsa: en este motor la edición NUNCA escribió
+        // ni el movimiento de salida ni asiento alguno (la auditoría en
+        // vivo del 2026-12-03 lo vio: transferir y revertir dejaba el
+        // Historial vacío; el servidor no sufría esto porque su «old»
+        // es una copia de la consulta). Todo el bloque de abajo lee la
+        // foto, nunca la fila ya mutada.
+        const oldBefore = old ? { ...old } : null;
         updateRow("students", args.id, status ? { ...values, status } : values);
-        if (old) {
+        if (oldBefore) {
           const today = todayISO();
-          const oldGroup = groupLabel(old);
-          const completesEntry = old.status === "activo" && !old.entryDate && !!args.entryDate
-            && args.type !== "Transferido" && args.type !== "Egresado";
+          const oldGroup = groupLabel(oldBefore);
+          // mge-v26 (espejo del servidor): las ramas de movimiento
+          // miran el estado EFECTIVO (el del tipo vigente), no el
+          // status guardado — con el status desincronizado, una salida
+          // real no dejaba ni el movimiento ni rastro en el Historial.
+          const oldEff = effectiveStudentStatus(oldBefore);
+          // mge-v26 (ampliación, espejo del servidor): TODO cambio de
+          // TIPO deja su asiento en el Historial — tipo anterior →
+          // tipo nuevo, quién y cuándo. La acción «Tipo: …» es INERTE
+          // para la derivación de la bitácora (no es ingreso, ni
+          // salida, ni empieza por «Cambio», y no lleva grupos).
+          if (args.type !== oldBefore.type) {
+            writeHistory([{
+              studentName: fullNameStr,
+              action: `Tipo: ${oldBefore.type} → ${args.type}`,
+              fromGroup: null, toGroup: null,
+              roleName: `${info.role} · ${info.user.name}`,
+              date: today,
+            }]);
+          }
+          const completesEntry = oldEff === "activo" && !oldBefore.entryDate && !!args.entryDate
+            && !isOutOfCenterType(args.type);
           if (completesEntry) {
-            const prior = DB.tables.historyLog.filter((h) => h.studentName === `${old.firstNames} ${old.lastNames}`);
+            const prior = DB.tables.historyLog.filter((h) => h.studentName === `${oldBefore.firstNames} ${oldBefore.lastNames}`);
             const hasEntry = prior.some((h) => h.action === "Inscrito" || h.action === "Reinscrito");
             if (!hasEntry) {
               writeHistory([{ studentName: fullNameStr, action: args.type === "Reinscrito" ? "Reinscrito" : "Inscrito", fromGroup: null, toGroup: groupStr, roleName: info.role, date: args.entryDate }]);
             }
-          } else if (old.status === "activo" && (args.type === "Transferido" || args.type === "Egresado") && args.type !== old.type) {
+          } else if (oldEff === "activo" && isOutOfCenterType(args.type) && args.type !== oldBefore.type) {
             writeHistory([{ studentName: fullNameStr, action: args.type, fromGroup: oldGroup, toGroup: null, roleName: info.role, date: today }]);
-          } else if (old.status !== "activo" && status === "activo") {
+          } else if (oldEff !== "activo" && status === "activo") {
             writeHistory([{ studentName: fullNameStr, action: "Reinscrito", fromGroup: null, toGroup: groupStr, roleName: info.role, date: args.entryDate ?? today }]);
-          } else if (old.status === "activo" && oldGroup !== groupStr) {
+          } else if (oldEff === "activo" && oldGroup !== groupStr) {
             writeHistory([{ studentName: fullNameStr, action: "Cambio de grupo", fromGroup: oldGroup, toGroup: groupStr, roleName: info.role, date: today }]);
           }
         }
         return { id: args.id };
       }
-      const goesHistory = args.type === "Transferido" || args.type === "Egresado";
+      const goesHistory = isOutOfCenterType(args.type);
       const row = insertRow("students", { ...values, status: goesHistory ? "historial" : "activo", isExample: 0, createdAt: nowMs() });
       if (!goesHistory && args.entryDate) {
         const action = args.type === "Reinscrito" ? "Reinscrito" : args.type === "Promovido" ? "Promovido" : "Inscrito";
@@ -2499,6 +2550,8 @@
           to = groupLabel({ grade: args.targetGrade, section: s.section, tanda: s.tanda });
         } else if (args.action === "transferido") {
           update = { type: "Transferido", status: "historial" }; actionLabel = "Transferido"; to = "Fuera del centro (historial)";
+        } else if (args.action === "abandonado") {
+          update = { type: "Abandonado", status: "historial" }; actionLabel = "Abandonado"; to = "Fuera del centro (historial)";
         } else if (args.action === "reinscrito") {
           update = { type: "Reinscrito", status: "activo" }; actionLabel = "Pasa a reinscrito (nuevo año)";
         }
@@ -2547,7 +2600,7 @@
         return { studentId: dup.id, duplicate: true, missing: [] };
       }
       const type = p["type"] ?? "Nuevo";
-      const goesHistory = type === "Transferido" || type === "Egresado";
+      const goesHistory = isOutOfCenterType(type);
       const inserted = insertRow("students", {
         firstNames: p["firstNames"] ?? "", lastNames: p["lastNames"] ?? "",
         sex: p["sex"] === "M" ? "M" : "F",
@@ -2680,14 +2733,14 @@
           grade: r.grade, section: "A", tanda: r.tanda, type: r.type,
           entryDate, guardianPhone,
           missing: JSON.stringify(rowMissing),
-          status: r.type === "Transferido" || r.type === "Egresado" ? "historial" : "activo",
+          status: isOutOfCenterType(r.type) ? "historial" : "activo",
           isExample: 0,
         };
         if (cand) updateRow("students", cand.id, values);
         else insertRow("students", { ...values, createdAt: nowMs() });
       }
       writeHistory(args.rows
-        .filter((r) => r.type !== "Transferido" && r.type !== "Egresado" && !!r.entryDate)
+        .filter((r) => !isOutOfCenterType(r.type) && !!r.entryDate)
         .map((r) => ({
           studentName: `${r.firstNames} ${r.lastNames}`,
           action: r.type === "Reinscrito" ? "Reinscrito" : "Inscrito",
@@ -3830,6 +3883,35 @@
           ? "Este respaldo es de la versión anterior: no trae el reparto por meses de los pagos adelantados (P17), así que esos meses pueden verse como si faltara aplicar el pago. Todo lo demás se restauró."
           : null,
       };
+    },
+
+    // ---------- Historial: eliminar asientos (mge-v26) ----------
+    // Espejo del servidor: los seleccionados o TODOS, en UNA sola
+    // acción por lote (Administradora/Directora). Cada asiento cae con
+    // su tumba sellada (borrado expreso) y la constancia se escribe
+    // DESPUÉS, así que el asiento nuevo jamás se borra en su propio
+    // lote ni puede venir seleccionado en él.
+    deleteHistoryEntries: async (args) => {
+      const info = requireSession(args.token);
+      requireRole(info, ["Administradora", "Directora"]);
+      let targets;
+      if (args.all) {
+        targets = [...DB.tables.historyLog];
+      } else {
+        const ids = new Set(Array.isArray(args.ids) ? args.ids : []);
+        targets = DB.tables.historyLog.filter((h) => ids.has(h.id));
+      }
+      for (const h of targets) deleteRow("historyLog", h.id, { explicit: true });
+      if (targets.length > 0) {
+        writeHistory([{
+          studentName: "Historial",
+          action: `Se eliminaron ${targets.length} asientos del historial`,
+          fromGroup: null, toGroup: null,
+          roleName: `${info.role} · ${info.user.name}`,
+          date: todayISO(),
+        }]);
+      }
+      return { deleted: targets.length };
     },
 
     // ---------- Vaciado de fin de año (mge-v20, SOLO Administradora) ----------
