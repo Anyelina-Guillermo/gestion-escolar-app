@@ -16,11 +16,142 @@
          from the bundled pastel icon (see src/main.tsx). -->
     <link rel="icon" href="data:," />
     <title>Mi Gestión Escolar</title>
-    
     <script>window.MGE_CLOUD_EXPECTED = true;</script>
-    <script src="./firebase-config.js?v=mge-v30"></script>
-    <script src="./standalone.js?v=mge-v30"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-f4a2p1t0.css"><script type="module" crossorigin src="./assets/index-nqg67nr2.js"></script></head>
+    <script src="./firebase-config.js?v=mge-v31"></script>
+    <script src="./standalone.js?v=mge-v31"></script>
+    <!-- Tipografía de la marca (Fase 1: Baloo 2 + Quicksand) como
+         <link> en paralelo — mge-v31: jamás como @import al frente de
+         la hoja de estilos, que la dejaba entera rehén de esta
+         petición. Si las fuentes no llegan, la marca pinta igual con
+         la pila local. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Quicksand:wght@400;500;600;700&display=swap" />
+    <script>
+      // Tema desde el primer fotograma (mge-v31): la elección guardada
+      // por el botón 🌙/☀️ se aplica al <html> antes de pintar, sin
+      // esperar a que cargue el paquete.
+      try {
+        var mgeTheme = localStorage.getItem("mge_theme");
+        if (mgeTheme === "dark" || mgeTheme === "light") document.documentElement.dataset.theme = mgeTheme;
+      } catch (e) { /* sin almacenamiento: manda el sistema */ }
+    </script>
+    <style id="mge-critical">
+      /* Red de seguridad de la marca (mge-v31): si la hoja de estilos
+         del paquete no llegara a cargar en un equipo, la app pinta
+         IGUAL con sus colores pastel, su degradado y sus tarjetas —
+         nunca cruda. La hoja completa, cuando carga, manda sobre
+         esto. Variables de ambos temas, igual que en theme.css. */
+      :root {
+        color-scheme: light;
+        --bg: #fdf7ff; --bg-soft: #f3edfd;
+        --bg-grad: linear-gradient(160deg, #fbcfe0 0%, #f3eafd 30%, #ddd0fa 52%, #a9e0e0 80%, #f6e3ae 120%);
+        --header-grad: linear-gradient(100deg, rgb(251 207 224 / 0.96), rgb(221 208 250 / 0.96) 48%, rgb(169 224 224 / 0.96));
+        --surface: #fffefe; --surface-alt: #f6f1ff;
+        --text: #3d3358; --dim: #7a7099; --border: #e2d2f6; --accent: #8b7bc7;
+        --accent-strong: #6d5bb0; --accent-soft: #e9e2fb; --mint-soft: #c8eded;
+        --pink-soft: #fdd4e3; --pink-strong: #d6336c; --cream: #f9eac1;
+        --btn-grad: linear-gradient(120deg, #8b7bc7 0%, #b678c4 52%, #ef7ba6 100%);
+        --ok: #22714f; --warn: #9a5b12; --bad: #c2255c; --radius: 20px;
+        --font-sans: "Quicksand", ui-rounded, system-ui, sans-serif;
+        --font-display: "Baloo 2", "Quicksand", ui-rounded, system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --bg: #241d3d; --bg-soft: #2b2350;
+          --bg-grad: linear-gradient(160deg, #3a2350 0%, #241d3d 38%, #2b2350 62%, #1e3833 100%);
+          --header-grad: linear-gradient(100deg, rgb(89 50 74 / 0.95), rgb(69 58 110 / 0.95) 48%, rgb(47 79 76 / 0.95));
+          --surface: #332b54; --surface-alt: #3b3263;
+          --text: #f3efff; --dim: #c2b6e2; --border: #554a85; --accent: #bfa9ec;
+          --accent-strong: #dccdf7; --accent-soft: #4a3d75; --mint-soft: #275550;
+          --pink-soft: #5c3350; --pink-strong: #ff8fab; --cream: #6e5c26;
+          --btn-grad: linear-gradient(120deg, #7a67b8 0%, #9d6bb5 52%, #c65d8c 100%);
+          --ok: #7fd6ae; --warn: #ffb37f; --bad: #ff8fab;
+        }
+      }
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #fdf7ff; --bg-soft: #f3edfd;
+        --bg-grad: linear-gradient(160deg, #fbcfe0 0%, #f3eafd 30%, #ddd0fa 52%, #a9e0e0 80%, #f6e3ae 120%);
+        --header-grad: linear-gradient(100deg, rgb(251 207 224 / 0.96), rgb(221 208 250 / 0.96) 48%, rgb(169 224 224 / 0.96));
+        --surface: #fffefe; --surface-alt: #f6f1ff;
+        --text: #3d3358; --dim: #7a7099; --border: #e2d2f6; --accent: #8b7bc7;
+        --accent-strong: #6d5bb0; --accent-soft: #e9e2fb; --mint-soft: #c8eded;
+        --pink-soft: #fdd4e3; --pink-strong: #d6336c; --cream: #f9eac1;
+        --btn-grad: linear-gradient(120deg, #8b7bc7 0%, #b678c4 52%, #ef7ba6 100%);
+        --ok: #22714f; --warn: #9a5b12; --bad: #c2255c;
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #241d3d; --bg-soft: #2b2350;
+        --bg-grad: linear-gradient(160deg, #3a2350 0%, #241d3d 38%, #2b2350 62%, #1e3833 100%);
+        --header-grad: linear-gradient(100deg, rgb(89 50 74 / 0.95), rgb(69 58 110 / 0.95) 48%, rgb(47 79 76 / 0.95));
+        --surface: #332b54; --surface-alt: #3b3263;
+        --text: #f3efff; --dim: #c2b6e2; --border: #554a85; --accent: #bfa9ec;
+        --accent-strong: #dccdf7; --accent-soft: #4a3d75; --mint-soft: #275550;
+        --pink-soft: #5c3350; --pink-strong: #ff8fab; --cream: #6e5c26;
+        --btn-grad: linear-gradient(120deg, #7a67b8 0%, #9d6bb5 52%, #c65d8c 100%);
+        --ok: #7fd6ae; --warn: #ffb37f; --bad: #ff8fab;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg-grad);
+        background-attachment: fixed;
+        color: var(--text);
+        margin: 0;
+      }
+      .font-display { font-family: var(--font-display); }
+      .app-header { background: var(--header-grad); }
+      .card {
+        background: var(--surface);
+        border: 1.5px solid var(--border);
+        border-radius: var(--radius);
+        box-shadow: 0 4px 18px rgb(109 91 176 / 0.10), 0 1px 4px rgb(240 98 146 / 0.06);
+      }
+      .btn-primary {
+        background: var(--btn-grad); color: #fff; border-radius: 999px;
+        padding: 0.5rem 1.1rem; font-weight: 700; min-height: 2.5rem;
+        box-shadow: 0 3px 10px rgb(139 123 199 / 0.35);
+      }
+      .btn-soft {
+        background: var(--accent-soft); color: var(--accent-strong);
+        border-radius: 999px; padding: 0.45rem 1rem; font-weight: 700; min-height: 2.5rem;
+      }
+      .btn-ghost {
+        background: var(--surface); color: var(--dim);
+        border: 1.5px solid var(--border); border-radius: 999px;
+        padding: 0.45rem 1rem; font-weight: 600; min-height: 2.5rem;
+      }
+      .btn-danger {
+        background: var(--pink-soft); color: var(--pink-strong);
+        border-radius: 999px; padding: 0.45rem 1rem; font-weight: 700; min-height: 2.5rem;
+      }
+      .chip {
+        border: 1.5px solid var(--border); border-radius: 999px;
+        padding: 0.3rem 0.8rem; font-weight: 600;
+        background: var(--surface); color: var(--dim); min-height: 2.25rem;
+      }
+      .chip-on {
+        background: var(--btn-grad); border-color: transparent; color: #fff;
+        box-shadow: 0 3px 10px rgb(139 123 199 / 0.30);
+      }
+      .input {
+        background: var(--surface); border: 1.5px solid var(--border);
+        border-radius: 14px; padding: 0.45rem 0.7rem; color: var(--text); width: 100%;
+      }
+      .pill {
+        display: inline-block; border-radius: 999px;
+        padding: 0.1rem 0.6rem; font-size: 0.75rem; font-weight: 700;
+      }
+      .hero-grad {
+        background: linear-gradient(120deg, var(--pink-soft) 0%, var(--accent-soft) 52%, var(--mint-soft) 100%);
+        border: 1.5px solid var(--border); border-radius: var(--radius);
+        box-shadow: 0 4px 18px rgb(109 91 176 / 0.10);
+      }
+    </style>
+    
+  <link rel="stylesheet" crossorigin href="./assets/index-3mpwcaxw.css"><script type="module" crossorigin src="./assets/index-e4r2pegq.js"></script></head>
   <body>
     <div
       data-generated-space-root=""

@@ -121,9 +121,24 @@
     const variant = (8 + (parseInt(raw.slice(16, 17), 16) % 4)).toString(16);
     return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-4${raw.slice(13, 16)}-${variant}${raw.slice(17, 20)}-${raw.slice(20, 32)}`;
   }
+  // mge-v31 (B): la identidad de una APLICACIÓN de pago (P17) se deriva
+  // de (pago, mes): un pago aplica a cada mes UNA sola vez por
+  // construcción del plan, así que (paymentId, año, mes) ES su clave
+  // natural. Con uid determinista, cualquier re-creación de la misma
+  // aplicación — el reintento tras un timeout de 25 s, la re-aplicación
+  // de una edición — acuña EL MISMO uid y reemplaza EL MISMO documento
+  // en la nube, en vez de parir un gemelo que duplica el abono (en
+  // vivo, 2026-12-05: octubre quedó aplicado dos veces, RD$2,000
+  // debiendo ser RD$1,000, porque la edición re-aplicó con uids al
+  // azar y la tumba de la aplicación vieja no llegó).
+  function applicationNaturalKey(r) {
+    if (r?.paymentId == null || r?.year == null || r?.month == null) return null;
+    return `app:${r.paymentId}:${r.year}:${r.month}`;
+  }
   const naturalUidFor = (table, row) => table === "students"
     ? stableUid(`student:${studentNaturalKey(row)}`)
-    : table === "teachers" ? stableUid(`teacher:${teacherNaturalKey(row)}`) : null;
+    : table === "teachers" ? stableUid(`teacher:${teacherNaturalKey(row)}`)
+    : table === "paymentApplications" ? (applicationNaturalKey(row) ? stableUid(applicationNaturalKey(row)) : null) : null;
   function schoolYearForISO(iso) {
     const y = Number(String(iso).slice(0, 4)); const m = Number(String(iso).slice(5, 7));
     const start = m >= 9 ? y : y - 1;
@@ -571,11 +586,20 @@
       };
     } catch { return fallback; }
   }
+  // mge-v31 (C2): UNA sola normalización del nombre de usuario en toda
+  // validación de acceso: sin espacios, en minúsculas y SIN la «@»
+  // inicial — la app muestra los usuarios como «@nombre» y escribirlos
+  // tal cual debe entrar igual (en vivo, «@dirauditoria» fue rechazado
+  // y «dirauditoria» entró). Registro, entradas (local, nube, respaldo
+  // y canje), intentos fallidos y alertas comparten esta misma clave.
+  function normUsername(u) {
+    return String(u ?? "").trim().toLowerCase().replace(/^@+/, "");
+  }
   // Freno B4: tras 5 intentos fallidos seguidos, ese usuario queda
   // bloqueado 15 minutos en este equipo (nunca permanente). Devuelve los
   // minutos que faltan, o 0 si no hay bloqueo vigente.
   function loginLockMinutes(username) {
-    const lock = DB.tables.failedLogins.find((f) => f.username === String(username).trim().toLowerCase());
+    const lock = DB.tables.failedLogins.find((f) => f.username === normUsername(username));
     if (lock && lock.attempts >= 5 && nowMs() - lock.lastAt < 15 * 60 * 1000) {
       return Math.max(1, Math.ceil((15 * 60 * 1000 - (nowMs() - lock.lastAt)) / 60000));
     }
@@ -666,6 +690,36 @@
       // el mismo registro creado/restaurado en dos equipos recibe el
       // MISMO uid en ambos, y la nube lo guarda una sola vez.
       row.uid = naturalUidFor(table, row) ?? crypto.randomUUID();
+    }
+    // mge-v31 (B): si el uid determinista de esta fila tiene una tumba
+    // pendiente (su generación anterior se borró en esta misma acción
+    // — p. ej. la re-aplicación de un pago borra y recrea sus
+    // aplicaciones), la fila nueva nace ESTRICTAMENTE más reciente que
+    // su tumba: con marcas empatadas la nube conserva la tumba y la
+    // fila viva se marca «resuelta» sin aterrizar jamás — el pago
+    // quedaría sin aplicaciones en la nube aunque este equipo las ve
+    // perfectas.
+    if (row.uid != null) {
+      for (const t of DB.tombstones) {
+        if (t.table === table && t.uid === row.uid && (row.updatedAt ?? 0) <= (t.updatedAt ?? 0)) {
+          row.updatedAt = (t.updatedAt ?? 0) + 1;
+        }
+      }
+    }
+    // mge-v31 (B): una aplicación de pago con la identidad determinista
+    // (pago, mes) YA presente en la tabla no nace dos veces: el
+    // reintento/la re-aplicación ACTUALIZA la misma fila (su monto
+    // vigente) y la vuelve a marcar para subir — el documento de la
+    // nube es el mismo y el abono jamás se duplica en este equipo.
+    if (table === "paymentApplications" && row.uid != null) {
+      const existing = DB.tables[table].find((r) => r.uid === row.uid);
+      if (existing) {
+        existing.studentId = row.studentId;
+        existing.amount = row.amount;
+        existing.updatedAt = nowMs();
+        markDirty(table, existing.id);
+        return existing;
+      }
     }
     DB.tables[table].push(row);
     markDirty(table, row.id);
@@ -1849,7 +1903,7 @@
     };
   }
   function recordFailedLogin(username, accountExists) {
-    const key = String(username).toLowerCase();
+    const key = normUsername(username);
     const now = nowMs();
     const row = DB.tables.failedLogins.find((f) => f.username === key);
     if (row) { row.attempts += 1; row.lastAt = now; row.accountExists = accountExists ? 1 : 0; row.updatedAt = now; scheduleSave(); }
@@ -1857,13 +1911,13 @@
       const r = { username: key, accountExists: accountExists ? 1 : 0, attempts: 1, lastAt: now, updatedAt: now };
       DB.tables.failedLogins.push(r); scheduleSave();
     }
-    if (cloud.mode === "cloud") void cloud.recordAlert(username, accountExists);
+    if (cloud.mode === "cloud") void cloud.recordAlert(key, accountExists);
   }
   function clearFailedLogin(username) {
-    const key = String(username).toLowerCase();
+    const key = normUsername(username);
     const i = DB.tables.failedLogins.findIndex((f) => f.username === key);
     if (i !== -1) { DB.tables.failedLogins.splice(i, 1); scheduleSave(); }
-    if (cloud.mode === "cloud") void cloud.clearAlert(username);
+    if (cloud.mode === "cloud") void cloud.clearAlert(key);
   }
 
   // ----- P2: códigos de recuperación de la Administradora (sin internet).
@@ -3907,7 +3961,7 @@
     dismissLoginAlert: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
-      const acct = DB.tables.users.find((u) => u.username === String(args.username).toLowerCase());
+      const acct = DB.tables.users.find((u) => u.username === normUsername(args.username));
       if (acct && acct.status === "activa") {
         throw new Error("Ese aviso es de una cuenta activa: se limpia solo cuando la persona logre entrar o reciba una contraseña provisional.");
       }
@@ -4400,7 +4454,7 @@
     return alertChain;
   }
   cloud.recordAlert = (username, accountExists) => {
-    const docId = String(username).toLowerCase();
+    const docId = normUsername(username);
     return enqueueAlertWrite(async () => {
       try {
         await withSignedSlot(async () => {
@@ -4424,8 +4478,8 @@
     // se borra en cuanto la persona entra con su sesión real. Sin
     // ruido en el diagnóstico por algo esperado.
     if (!cloud.sessionActiva) return;
-    try { await cloud.fs.collection("alertas").doc(String(username).toLowerCase()).delete(); }
-    catch (e) { noteSyncDiag({ via: "alertas", collection: "alertas", docId: String(username).toLowerCase(), code: errCode(e), message: e?.message ?? "" }); }
+    try { await cloud.fs.collection("alertas").doc(normUsername(username)).delete(); }
+    catch (e) { noteSyncDiag({ via: "alertas", collection: "alertas", docId: normUsername(username), code: errCode(e), message: e?.message ?? "" }); }
   };
   async function pullAlerts() {
     // B4 (auditoría 2026-11-30, A-3): las alertas de la nube alimentan
@@ -5204,12 +5258,52 @@
   // Guarda de elegibilidad = la de v23: solo filas con id local
   // válido y único. Idempotente; corre en cada entrada hasta quedar
   // en cero (mge-v27: con cualquier rol).
+  // mge-v31 (C3): la clave de contenido compara la MISMA actividad
+  // aunque sus generaciones la escribieran con formatos distintos —
+  // era el hueco por el que los 5 eventos de diciembre se veían
+  // DOBLES en un equipo con la copia vieja (auditoría 2026-12-05):
+  // la fecha como «07/12/2026» contra «2026-12-07», la hora como
+  // «8:00 a. m.» contra «08:00» y el guion largo «—» del título
+  // contra el corto «-» producían claves distintas para el mismo
+  // evento y la fusión no lo veía. La normalización es SOLO de
+  // formato (guiones, fecha a ISO, hora a «HH:MM» de 24 h, y el
+  // texto con la normalización de siempre de la casa: minúsculas
+  // sin acentos): dos actividades que difieren en título, día, hora
+  // real o categoría siguen teniendo claves distintas y jamás se
+  // funden.
+  function eventTextKey(s) {
+    return normKeyText(String(s ?? "").replace(/[‐-―]/g, "-"));
+  }
+  function eventDateKey(v) {
+    const s = String(v ?? "").trim();
+    let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+    m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+    if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+    return s;
+  }
+  function eventTimeKey(v) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      // Minutos desde medianoche (el formato de la jornada).
+      const h = Math.floor(v / 60); const min = v % 60;
+      return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    }
+    const s = String(v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (!s) return "";
+    const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(a\.?\s*m\.?|p\.?\s*m\.?)?$/);
+    if (!m) return s;
+    let h = Number(m[1]);
+    const ap = (m[3] ?? "").replace(/[.\s]/g, "");
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+    return `${String(h).padStart(2, "0")}:${m[2]}`;
+  }
   function eventContentKey(e) {
     return [
-      String(e.title ?? "").trim().replace(/\s+/g, " "),
-      String(e.date ?? ""),
-      String(e.time ?? ""),
-      String(e.category ?? "").trim(),
+      eventTextKey(e.title ?? ""),
+      eventDateKey(e.date ?? ""),
+      eventTimeKey(e.time ?? ""),
+      eventTextKey(e.category ?? ""),
     ].join("|");
   }
   function fuseEventTwins() {
@@ -5360,6 +5454,57 @@
       markDirty("scheduleEntries", keeper.id);
     }
     if (removed > 0) noteShield("fusedScheduleTwins", `${removed} bloque(s) gemelo(s) del horario fundidos en la entrada`);
+    return removed;
+  }
+  // ── COLAPSO DE APLICACIONES DUPLICADAS (mge-v31, B) ────────────
+  // La mitad defensiva de la idempotencia de aplicaciones: las
+  // duplicadas que YA viven en la nube (nacidas antes de la identidad
+  // determinista: una edición re-aplicó con uid al azar y la tumba de
+  // la aplicación vieja no llegó — octubre aplicado dos veces en
+  // vivo) bajan como dos filas del mismo (pago, mes) y esta pasada,
+  // al final de cada bajada, las funde en UNA: conserva la tocada más
+  // recientemente (desempate: la de identidad determinista, luego el
+  // id menor) y retira las demás — con tumba si su uid es otro
+  // documento, con empalme solo local si comparten el documento.
+  // GUARDA: solo colapsa grupos donde TODAS las filas son del mismo
+  // estudiante (paymentId es un número local del equipo que creó el
+  // pago: si los studentId difieren, no son el mismo pago y no se
+  // toca nada). Idempotente; sin duplicadas es un no-op barato.
+  function collapseApplicationDuplicates() {
+    if (!DB) return 0;
+    const rows = DB.tables.paymentApplications;
+    if (!rows || rows.length < 2) return 0;
+    const groups = new Map();
+    for (const r of rows) {
+      const k = applicationNaturalKey(r);
+      if (!k) continue;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
+    let removed = 0;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      if (!group.every((r) => r.studentId === group[0].studentId)) continue;
+      const detUid = naturalUidFor("paymentApplications", group[0]);
+      const sorted = [...group].sort((a, b) => ((b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+        || ((b.uid === detUid) - (a.uid === detUid)) || (a.id - b.id));
+      const keeper = sorted[0];
+      for (const loser of sorted.slice(1)) {
+        const sameUid = loser.uid != null && keeper.uid != null && loser.uid === keeper.uid;
+        if (sameUid) {
+          const i = DB.tables.paymentApplications.indexOf(loser);
+          if (i !== -1) DB.tables.paymentApplications.splice(i, 1);
+        } else {
+          deleteRow("paymentApplications", loser.id);
+        }
+        removed += 1;
+      }
+      if (removed > 0) markDirty("paymentApplications", keeper.id);
+    }
+    if (removed > 0) {
+      noteShield("collapsedApplicationDuplicates", `${removed} aplicación(es) de pago duplicada(s) fundidas en la bajada`);
+      scheduleSave();
+    }
     return removed;
   }
   function sweepOrphanChildren() {
@@ -5633,6 +5778,14 @@
       const f0 = pullErrors[0];
       cloud.lastPullError = `Bajada: ${pullErrors.length} colección(es) no bajaron (${f0.collection}: ${f0.code}). Se reintenta solo; el detalle está en el Diagnóstico de sincronización.`;
     }
+    // mge-v31 (B): con la foto de la nube ya fusionada en la tabla,
+    // las aplicaciones de pago duplicadas del mismo (pago, mes) —
+    // restos de re-aplicaciones anteriores a la identidad
+    // determinista — se funden en una sola antes de que nadie lea
+    // Cobros con el abono duplicado.
+    try {
+      if (collapseApplicationDuplicates() > 0) notifyUiRefresh();
+    } catch { /* la pasada se reintenta en la próxima bajada */ }
     return { errors: pullErrors };
   }
   function subscribeCloud(role, teacherRec) {
@@ -6291,7 +6444,7 @@
     if (typeof window !== "undefined" && window.MGE_CLOUD_EXPECTED && !cloudConfigured()) {
       throw new Error("No se pudo comprobar la nube: la configuración de conexión no cargó en este equipo. Revisa tu conexión, cierra la app y vuelve a abrirla antes de crear una cuenta.");
     }
-    const username = String(args.username).toLowerCase();
+    const username = normUsername(args.username);
     if (DB.tables.users.some((u) => u.username === username)) throw new Error("Ese usuario ya existe. Elige otro.");
     // P21: la fundadora LOCAL solo nace cuando NO hay nube configurada
     // (el sistema es este equipo). Con nube configurada pero sin poder
@@ -6323,14 +6476,14 @@
     // Freno B4: mientras dura el bloqueo no se cuentan más intentos (para
     // no extenderlo solo); el contador se reinicia con un ingreso correcto.
     assertNotLocked(args.username);
-    const user = DB.tables.users.find((u) => u.username === String(args.username).toLowerCase());
+    const user = DB.tables.users.find((u) => u.username === normUsername(args.username));
     if (!user) {
-      recordFailedLogin(String(args.username).trim(), false);
+      recordFailedLogin(normUsername(args.username), false);
       throw new Error("Usuario o contraseña incorrectos.");
     }
     const hash = await hashPassword(args.password, user.salt);
     if (hash !== user.passwordHash) {
-      recordFailedLogin(String(args.username).trim(), true);
+      recordFailedLogin(normUsername(args.username), true);
       throw new Error("Usuario o contraseña incorrectos.");
     }
     if (user.status === "pendiente") {
@@ -6384,7 +6537,7 @@
   // Ingreso de respaldo SIN conexión: solo sirve para una cuenta que ya
   // entró alguna vez en ESTE equipo (tiene huella local guardada).
   async function tryOfflineLogin(args) {
-    const username = String(args.username).trim().toLowerCase();
+    const username = normUsername(args.username);
     const user = DB.tables.users.find((u) => u.username === username);
     if (!user || !user.passwordHash || !user.salt) return null;
     const hash = await hashPassword(args.password, user.salt);
@@ -6470,7 +6623,7 @@
   // ------------------------------------------------------------------ cuentas: modo nube (Firebase Auth)
   async function cloudRegister(args) {
     ensureSeed();
-    const username = String(args.username).toLowerCase();
+    const username = normUsername(args.username);
     const localDup = DB.tables.users.find((u) => u.username === username);
     if (localDup && !localDup.uid) {
       throw new Error("Ese usuario ya existe en este equipo. Entra con tu contraseña y tu cuenta se vinculará a la nube.");
@@ -6929,7 +7082,7 @@
     // Freno B4 también en la nube: el bloqueo es por usuario en este
     // equipo y se revisa antes de tocar Firebase.
     assertNotLocked(args.username);
-    const username = String(args.username).trim().toLowerCase();
+    const username = normUsername(args.username);
     let authErrorCode = null;
     let cred = null;
     try {
@@ -6939,7 +7092,7 @@
       const prof = await fetchProfile(cred.user.uid);
       if (!prof) {
         try { await cloud.auth.signOut(); } catch { /* noop */ }
-        recordFailedLogin(String(args.username).trim(), false);
+        recordFailedLogin(normUsername(args.username), false);
         throw new Error("Usuario o contraseña incorrectos.");
       }
       const localUser = profileToLocalUser(cred.user.uid, prof.data);
@@ -7142,7 +7295,7 @@
         // contraseña — cae al error genérico de abajo.
       }
     }
-    recordFailedLogin(String(args.username).trim(), authErrorCode === "auth/wrong-password" || authErrorCode === "auth/invalid-credential");
+    recordFailedLogin(username, authErrorCode === "auth/wrong-password" || authErrorCode === "auth/invalid-credential");
     throw new Error("Usuario o contraseña incorrectos.");
   }
 
@@ -7453,7 +7606,7 @@
     redeemRecoveryCode: async (args) => {
       await cloud.ready;
       ensureSeed();
-      const username = String(args.username ?? "").trim().toLowerCase();
+      const username = normUsername(args.username);
       assertNotLocked(username);
       const normalized = normalizeRecoveryCode(args.code);
       let user = DB.tables.users.find((u) => u.username === username) ?? null;
@@ -7509,18 +7662,18 @@
       }
       if (!localMatch && !canjeBurned) {
         if (cloudUnreachable && cloudConfigured()) {
-          recordFailedLogin(String(args.username ?? "").trim(), !!user);
+          recordFailedLogin(username, !!user);
           throw new Error("No se pudo comprobar el código en la nube desde este equipo: revisa tu conexión a internet e inténtalo de nuevo.");
         }
         if (user && !isLocalAdmin) {
-          recordFailedLogin(String(args.username ?? "").trim(), true);
+          recordFailedLogin(username, true);
           throw new Error("La recuperación con código es solo para la cuenta Administradora.");
         }
-        recordFailedLogin(String(args.username ?? "").trim(), !!user);
+        recordFailedLogin(username, !!user);
         throw new Error("Ese código no es válido (o ya fue usado). Revisa el papel de tus códigos e inténtalo de nuevo.");
       }
       if (!user) {
-        recordFailedLogin(String(args.username ?? "").trim(), false);
+        recordFailedLogin(username, false);
         throw new Error("Ese código no es válido (o ya fue usado). Revisa el papel de tus códigos e inténtalo de nuevo.");
       }
       // Éxito: el código queda ANULADO donde viva (huella local y/o
