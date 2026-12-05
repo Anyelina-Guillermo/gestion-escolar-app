@@ -657,7 +657,7 @@
     // dejaban equipos con tablas vacías y marcas altas (los datos
     // «desaparecían» en ese equipo). `cloudAlerts` guarda las alertas de
     // la nube SOLO para mostrarlas (B4: jamás alimentan el bloqueo).
-    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {}, condemned: {}, quarantined: {}, pushFails: {}, syncDiag: [], authDiag: null };
+    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, alertTombstones: {}, uidAliases: {}, condemned: {}, quarantined: {}, pushFails: {}, syncDiag: [], authDiag: null };
   }
   // Banderas de pasos únicos (migraciones, deduplicación): viven en la
   // base; el localStorage heredado se respeta como respaldo de lectura.
@@ -1007,6 +1007,10 @@
     if (!DB.pullWm || typeof DB.pullWm !== "object") DB.pullWm = {};
     if (!DB.flags || typeof DB.flags !== "object") DB.flags = {};
     if (!DB.cloudAlerts || typeof DB.cloudAlerts !== "object") DB.cloudAlerts = {};
+    // mge-v32: tumbas de alertas descartadas (clave normalizada → hora
+    // del descarte): la bajada no resucita una alerta ya descartada
+    // aunque su documento legado siga un tiempo en la nube.
+    if (!DB.alertTombstones || typeof DB.alertTombstones !== "object") DB.alertTombstones = {};
     if (!DB.condemned || typeof DB.condemned !== "object") DB.condemned = {};
     // v28 (D1): cuarentena de escrituras rechazadas de forma permanente
     // y su conteo de rechazos por clave (ver notePushRejection).
@@ -1915,9 +1919,30 @@
   }
   function clearFailedLogin(username) {
     const key = normUsername(username);
-    const i = DB.tables.failedLogins.findIndex((f) => f.username === key);
-    if (i !== -1) { DB.tables.failedLogins.splice(i, 1); scheduleSave(); }
-    if (cloud.mode === "cloud") void cloud.clearAlert(key);
+    // mge-v32: la alerta de un usuario puede vivir bajo VARIAS claves
+    // a la vez — la normalizada y las LEGADAS con «@», mayúsculas o
+    // espacios que escribieron las versiones anteriores (la de la
+    // dueña: «@dirauditoria», creada en la era en que la alerta se
+    // direccionaba sin normalizar). Borrar solo la fila exacta dejaba
+    // las variantes vivas: la ✕ «no funcionaba» y la bajada resucitaba
+    // la alerta. Ahora se retiran TODAS las variantes — la fila local,
+    // la foto de la nube en este equipo (cloudAlerts) — y queda una
+    // TUMBA local con la hora del descarte: si el documento legado de
+    // la nube tarda en borrarse, la bajada no lo resucita en el panel
+    // (pullAlerts lo suprime y lo retira al pasar); un intento NUEVO,
+    // con fecha posterior a la tumba, sí vuelve a alertar.
+    const variantIds = new Set([key, `@${key}`]);
+    for (const k of Object.keys(DB.cloudAlerts ?? {})) if (normUsername(k) === key) variantIds.add(k);
+    const rawArg = String(username ?? "").trim();
+    if (rawArg) variantIds.add(rawArg);
+    DB.tables.failedLogins = DB.tables.failedLogins.filter((f) => normUsername(f.username) !== key);
+    for (const k of Object.keys(DB.cloudAlerts ?? {})) {
+      if (normUsername(k) === key) delete DB.cloudAlerts[k];
+    }
+    if (!DB.alertTombstones || typeof DB.alertTombstones !== "object") DB.alertTombstones = {};
+    DB.alertTombstones[key] = nowMs();
+    scheduleSave();
+    if (cloud.mode === "cloud") void cloud.clearAlert(key, [...variantIds]);
   }
 
   // ----- P2: códigos de recuperación de la Administradora (sin internet).
@@ -2442,16 +2467,33 @@
     // reciente para el conteo mostrado, pero «locked» se calcula SOLO
     // con los intentos de este equipo — el bloqueo no viaja.
     const failedRows = role === "Administradora" ? (() => {
+      // mge-v32: la identidad de la alerta es la clave NORMALIZADA —
+      // las variantes legadas («@usuario», mayúsculas) de la tabla
+      // local y de la foto de la nube se funden en UNA sola alerta
+      // por persona (antes cada variante era una «alerta» distinta y
+      // la legada quedaba etiquetada con el accountExists grabado al
+      // fallar, aunque la cuenta existiera).
       const byUser = new Map();
       for (const f of DB.tables.failedLogins) {
-        byUser.set(f.username, {
-          username: f.username, accountExists: f.accountExists, attempts: f.attempts, lastAt: f.lastAt,
-          locked: f.attempts >= 5 && nowMs() - f.lastAt < 15 * 60 * 1000,
-        });
+        const key = normUsername(f.username);
+        const lockedHere = f.attempts >= 5 && nowMs() - f.lastAt < 15 * 60 * 1000;
+        const cur = byUser.get(key);
+        if (!cur) {
+          byUser.set(key, {
+            username: key, accountExists: f.accountExists, attempts: f.attempts, lastAt: f.lastAt,
+            locked: lockedHere,
+          });
+        } else {
+          if ((f.lastAt ?? 0) > (cur.lastAt ?? 0)) {
+            cur.accountExists = f.accountExists; cur.attempts = f.attempts; cur.lastAt = f.lastAt;
+          }
+          cur.locked = cur.locked || lockedHere;
+        }
       }
       for (const c of Object.values(DB.cloudAlerts ?? {})) {
-        const cur = byUser.get(c.username);
-        if (!cur) byUser.set(c.username, { username: c.username, accountExists: c.accountExists, attempts: c.attempts, lastAt: c.lastAt, locked: false });
+        const key = normUsername(c.username);
+        const cur = byUser.get(key);
+        if (!cur) byUser.set(key, { username: key, accountExists: c.accountExists, attempts: c.attempts, lastAt: c.lastAt, locked: false });
         else if ((c.lastAt ?? 0) > (cur.lastAt ?? 0)) {
           cur.accountExists = c.accountExists; cur.attempts = c.attempts; cur.lastAt = c.lastAt;
         }
@@ -2548,10 +2590,20 @@
       }),
       users: userRows ? userRows.map((u) => ({ id: u.id, name: u.name, username: u.username, roles: parseArr(u.roles), mustChangePassword: u.mustChangePassword === 1, teacherLinked: userHasLiveTeacher(DB.tables.teachers, u) })) : null,
       loginAlerts: failedRows ? failedRows.map((f) => {
-        const acct = (allUserRows ?? []).find((u) => u.username === f.username);
+        // mge-v32: la cuenta se busca por la clave NORMALIZADA y
+        // «existe» se calcula EN VIVO contra las cuentas de hoy — una
+        // alerta legada («@dirauditoria») de una cuenta real jamás se
+        // etiqueta «Usuario no existe» por el flag grabado al fallar.
+        const acct = (allUserRows ?? []).find((u) => normUsername(u.username) === f.username);
         return {
-          username: f.username, accountExists: f.accountExists === 1, attempts: f.attempts, lastAt: f.lastAt,
-          dismissible: !acct || acct.status === "pendiente",
+          username: f.username, accountExists: !!acct, attempts: f.attempts, lastAt: f.lastAt,
+          // mge-v32: la administradora puede descartar CUALQUIER aviso
+          // (el descarte borra la alerta y sus variantes; nunca toca
+          // la cuenta). Antes el payload ofrecía la ✕ para la alerta
+          // legada (no encontraba la cuenta con la clave cruda) y el
+          // handler la rechazaba (la encontraba con la normalizada):
+          // la ✕ «no funcionaba» en vivo.
+          dismissible: true,
           // B4: el bloqueo mostrado es SOLO el de este equipo (la fila
           // combinada ya lo trae calculado así en failedRows).
           locked: f.locked === true,
@@ -3961,10 +4013,14 @@
     dismissLoginAlert: async (args) => {
       const info = requireSession(args.token);
       requireRole(info, ["Administradora"]);
-      const acct = DB.tables.users.find((u) => u.username === normUsername(args.username));
-      if (acct && acct.status === "activa") {
-        throw new Error("Ese aviso es de una cuenta activa: se limpia solo cuando la persona logre entrar o reciba una contraseña provisional.");
-      }
+      // mge-v32: la administradora puede descartar CUALQUIER aviso,
+      // también el de una cuenta activa — el descarte borra SOLO la
+      // alerta (con todas sus variantes de clave, en este equipo y en
+      // la nube) y jamás toca la cuenta. La guarda anterior lo
+      // prohibía para cuentas activas y, combinada con la búsqueda
+      // por clave cruda del payload (que sí ofrecía la ✕ en la alerta
+      // legada «@dirauditoria»), dejaba el aviso imposible de quitar
+      // sin borrar la cuenta entera (en vivo, 2026-12-05).
       clearFailedLogin(args.username);
       return ok;
     },
@@ -4469,7 +4525,7 @@
       } catch (e) { noteSyncDiag({ via: "alertas", collection: "alertas", docId, code: errCode(e), message: e?.message ?? "" }); }
     });
   };
-  cloud.clearAlert = async (username) => {
+  cloud.clearAlert = async (username, extraIds = []) => {
     // v30: borrar la alerta de la nube exige, por las reglas, la
     // sesión REAL de la propia persona (o la de la administradora).
     // En una sesión «sin nube» ese borrado es imposible POR DISEÑO y
@@ -4478,8 +4534,25 @@
     // se borra en cuanto la persona entra con su sesión real. Sin
     // ruido en el diagnóstico por algo esperado.
     if (!cloud.sessionActiva) return;
-    try { await cloud.fs.collection("alertas").doc(normUsername(username)).delete(); }
-    catch (e) { noteSyncDiag({ via: "alertas", collection: "alertas", docId: normUsername(username), code: errCode(e), message: e?.message ?? "" }); }
+    // mge-v32: se borran TODOS los documentos del usuario — el
+    // normalizado y los LEGADOS que clearFailedLogin haya visto
+    // (docId crudo con «@» o mayúsculas): borrar solo el normalizado
+    // dejaba el legado vivo y la siguiente bajada resucitaba la
+    // alerta en el panel. Las escrituras van ENCADENADAS con las de
+    // recordAlert (la misma cadena), y solo el fallo del documento
+    // canónico se anota en el diagnóstico: el legado es limpieza a
+    // mejor esfuerzo (las reglas solo dejan borrarlo a la
+    // administradora o a la propia persona con su docId exacto; si
+    // este equipo no puede, la tumba local lo mantiene oculto y la
+    // bajada de la administradora lo retira al pasar).
+    const key = normUsername(username);
+    const ids = new Set([key, `@${key}`, ...extraIds.map((x) => String(x))]);
+    return enqueueAlertWrite(async () => {
+      for (const id of ids) {
+        try { await cloud.fs.collection("alertas").doc(id).delete(); }
+        catch (e) { if (id === key) noteSyncDiag({ via: "alertas", collection: "alertas", docId: key, code: errCode(e), message: e?.message ?? "" }); }
+      }
+    });
   };
   async function pullAlerts() {
     // B4 (auditoría 2026-11-30, A-3): las alertas de la nube alimentan
@@ -4493,13 +4566,38 @@
     try {
       const snap = await cloud.fs.collection("alertas").get();
       const fresh = {};
+      const tombs = DB.alertTombstones ?? {};
       for (const d of snap.docs) {
         const data = d.data();
-        fresh[d.id] = {
-          username: d.id, accountExists: data.accountExists ? 1 : 0,
-          attempts: data.attempts ?? 1, lastAt: data.lastAt ?? nowMs(),
-          updatedAt: data.updatedAt ?? nowMs(),
+        // mge-v32: la identidad de la alerta es la clave NORMALIZADA
+        // del documento: el legado «@usuario» y el normalizado son
+        // LA MISMA alerta y se funden en una sola entrada (manda el
+        // intento más reciente; el conteo mostrado es el mayor).
+        const key = normUsername(d.id);
+        const lastAt = data.lastAt ?? nowMs();
+        // Tumba de descarte (mge-v32): la administradora ya descartó
+        // esta alerta (hasta este intento): no vuelve al panel y su
+        // documento se retira de la nube al pasar — el descarte es
+        // permanente en todos los equipos. Un intento posterior a la
+        // tumba NO está cubierto: vuelve a alertar, como debe ser.
+        if (typeof tombs[key] === "number" && lastAt <= tombs[key]) {
+          if (cloud.sessionActiva) {
+            try { await cloud.fs.collection("alertas").doc(d.id).delete(); } catch { /* se reintenta en la próxima bajada */ }
+          }
+          continue;
+        }
+        const entry = {
+          username: key, accountExists: data.accountExists ? 1 : 0,
+          attempts: data.attempts ?? 1, lastAt,
+          updatedAt: data.updatedAt ?? lastAt,
         };
+        const prev = fresh[key];
+        if (!prev) fresh[key] = entry;
+        else {
+          if (entry.lastAt > prev.lastAt) { prev.lastAt = entry.lastAt; prev.accountExists = entry.accountExists; }
+          prev.attempts = Math.max(prev.attempts, entry.attempts);
+          prev.updatedAt = Math.max(prev.updatedAt, entry.updatedAt);
+        }
       }
       DB.cloudAlerts = fresh;
       scheduleSave();
@@ -5618,8 +5716,27 @@
     if (changed) notifyUiRefresh();
     return { seen, seenKeys, full: wm === 0, docs };
   }
+  // mge-v32: ¿la identidad VIVA de Firebase Auth es una sesión real?
+  // La bandera sessionActiva es un estado local, pero Firestore juzga
+  // la identidad que va EN la petición: si el hueco de Auth está
+  // vacío (restauración en curso, desalojo de una anónima) o lo ocupa
+  // una anónima (las firmas temporales de withSignedSlot y de los
+  // canjes), TODA lectura y escritura sale rechazada con
+  // permission-denied. Correr la pasada en ese estado no sincroniza
+  // nada y solo ENSUCIA el «Registro de fallos recientes» — en vivo
+  // llenó el registro (30) al primer arranque tras una actualización.
+  // Sin identidad real, la pasada se DIFIERE en silencio: no se anota
+  // ningún fallo y la sincronización no cambia (la siguiente señal —
+  // la entrada, el intervalo de 30 s, el primer plano, la reconexión
+  // — la corre con la sesión lista). Con la identidad correcta, los
+  // errores reales se reportan exactamente como antes.
+  function cloudIdentityReady() {
+    const au = cloud.auth?.currentUser;
+    return !!au && !au.isAnonymous;
+  }
   async function pullAll(role, teacherRec, forceFull = false) {
     if (cloud.mode !== "cloud") return { errors: [{ collection: "(nube)", code: "sin-modo-nube", message: "La nube no está activa en este equipo." }] };
+    if (!cloudIdentityReady()) return { errors: [], deferred: true };
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
     // v29: los fallos de BAJADA ya no se tragan en silencio por
@@ -6105,6 +6222,11 @@
   }
   async function pushDirty() {
     if (cloud.mode !== "cloud" || !cloud.fs || !cloud.sessionActiva || cloud.pushing) return;
+    // mge-v32: misma guarda que la bajada — sin identidad real de
+    // Auth, la subida se difiere en silencio en vez de anotar cada
+    // escritura rechazada como fallo (la cola queda intacta y la
+    // siguiente señal la reintenta con la sesión lista).
+    if (!cloudIdentityReady()) return;
     if (dirty.size === 0) return;
     if (pushStalled) {
       // Freno duro puesto: la subida automática no reintenta en
@@ -8338,6 +8460,12 @@
       // centrales no bajan limpias, no se descarta nada.
       const teacherRec0 = teacherRecordForUser(info.user.id);
       const probe = await pullAll(info.role, teacherRec0, true);
+      // mge-v32: una bajada DIFERIDA (la identidad de Auth aún no
+      // estaba lista) no es una bajada limpia: jamás se vacía el
+      // equipo fiándose de una foto que no llegó.
+      if (probe?.deferred) {
+        throw new Error("No se pudo restablecer: la sesión de nube de este equipo aún no está lista (la identidad de Firebase sigue estableciéndose). Tus datos locales NO se tocaron; espera unos segundos e inténtalo de nuevo.");
+      }
       const coreBad = (probe?.errors ?? []).filter((e) => ["estudiantes", "usuarios", "maestras", "ajustes"].includes(e.collection));
       if (coreBad.length > 0) {
         const f0 = coreBad[0];
