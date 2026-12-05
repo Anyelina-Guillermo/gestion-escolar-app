@@ -633,7 +633,7 @@
     // dejaban equipos con tablas vacías y marcas altas (los datos
     // «desaparecían» en ese equipo). `cloudAlerts` guarda las alertas de
     // la nube SOLO para mostrarlas (B4: jamás alimentan el bloqueo).
-    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {}, condemned: {} };
+    return { tables, seq, tombstones: [], pullWm: {}, flags: {}, cloudAlerts: {}, uidAliases: {}, condemned: {}, quarantined: {}, pushFails: {} };
   }
   // Banderas de pasos únicos (migraciones, deduplicación): viven en la
   // base; el localStorage heredado se respeta como respaldo de lectura.
@@ -942,6 +942,10 @@
     if (!DB.flags || typeof DB.flags !== "object") DB.flags = {};
     if (!DB.cloudAlerts || typeof DB.cloudAlerts !== "object") DB.cloudAlerts = {};
     if (!DB.condemned || typeof DB.condemned !== "object") DB.condemned = {};
+    // v28 (D1): cuarentena de escrituras rechazadas de forma permanente
+    // y su conteo de rechazos por clave (ver notePushRejection).
+    if (!DB.quarantined || typeof DB.quarantined !== "object") DB.quarantined = {};
+    if (!DB.pushFails || typeof DB.pushFails !== "object") DB.pushFails = {};
     // Migración S-4: las marcas de agua heredadas de localStorage se
     // adoptan una sola vez (la mayor de cada colección) y desde aquí
     // viven en la base; la variable del motor apunta al objeto de la base.
@@ -1094,7 +1098,7 @@
   // reparte solo entre los marcados, en orden cronológico, cada mes
   // hasta su cuota histórica; el excedente continúa por los meses
   // siguientes. Sin selección, reparto automático P17 de siempre.
-  function planMonthlyApplications(amount, selected, months) {
+  function planMonthlyApplications(amount, selected, months, confineToSelection = false) {
     const idx = (y, m) => y * 12 + (m - 1);
     const dueByIdx = new Map(months.map((c) => [idx(c.year, c.month), c]));
     const plan = [];
@@ -1113,7 +1117,7 @@
     };
     const sel = [...new Set(selected.map((s) => idx(s.year, s.month)))].sort((a, b) => a - b);
     for (const i of sel) serve(i);
-    if (remaining > 0) {
+    if (remaining > 0 && !confineToSelection) {
       const from = sel.length > 0 ? (sel[sel.length - 1] ?? 0) + 1 : Number.NEGATIVE_INFINITY;
       const ordered = [...dueByIdx.keys()].sort((a, b) => a - b);
       for (const i of ordered) if (i >= from) serve(i);
@@ -1155,7 +1159,7 @@
       months.push({ year: y, month: m, due });
       dueByKey[`${y}-${m}`] = due;
     }
-    return { applications: planMonthlyApplications(input.amount, selected ?? [], months), dueByKey };
+    return { applications: planMonthlyApplications(input.amount, selected ?? [], months, input.confineToSelection === true && selected !== null), dueByKey };
   }
   // Plan de aplicación de UN pago a partir de las filas vigentes del
   // estudiante (en una edición, las del pago editado ya descontadas).
@@ -1182,6 +1186,7 @@
       ],
       appliedOf,
       cuotaOf: (y, m) => priceForMonthSA(opts.history, y, m).cuota,
+      confineToSelection: opts.confineToSelection === true,
     });
   }
   // Aplica un plan ya calculado a las tablas locales: inserta las
@@ -2013,8 +2018,15 @@
     const EXIT_ACTIONS = new Set(["Transferido", "Abandonado", "Egresado", "Promovido a egresado", "Promovido"]);
     const nameKey = (s) => `${s.firstNames} ${s.lastNames}`;
     const movsByStudent = new Map();
-    const studentByName = new Map();
-    for (const s of allStudents) if (!studentByName.has(nameKey(s))) studentByName.set(nameKey(s), s);
+    // v28 (D3): TODOS los estudiantes por nombre (ver servidor): el
+    // sexo de una línea del historial es el del estudiante del
+    // movimiento, no el del primer tocayo de la lista.
+    const studentsByNameAll = new Map();
+    for (const s of allStudents) {
+      const arr = studentsByNameAll.get(nameKey(s)) ?? [];
+      arr.push(s);
+      studentsByNameAll.set(nameKey(s), arr);
+    }
     for (const h of allHistRows) {
       const arr = movsByStudent.get(h.studentName) ?? [];
       arr.push({ date: h.date, action: h.action, from: parseGroupLabel(h.fromGroup), to: parseGroupLabel(h.toGroup) });
@@ -2036,6 +2048,30 @@
         if (m.from) g = m.from;
       }
       return g;
+    };
+    // v28 (D3): sexo real del estudiante de un asiento del historial
+    // (mismo criterio que el servidor; con tocayos manda el grupo del
+    // asiento en su fecha).
+    const sexForMovement = (h) => {
+      const cands = studentsByNameAll.get(h.studentName) ?? [];
+      const first = cands[0];
+      if (!first) return "M";
+      if (cands.length === 1) return first.sex;
+      const to = parseGroupLabel(h.toGroup);
+      const from = parseGroupLabel(h.fromGroup);
+      const entry = ENTRY_ACTIONS.has(h.action);
+      const target = entry ? to : (from ?? to);
+      if (target) {
+        const byGroupThen = cands.find((s) => sameGroup(groupAt(s, h.date), target));
+        if (byGroupThen) return byGroupThen.sex;
+        if (entry) {
+          const byEntry = cands.find((s) => (s.entryDate ?? isoFromTs(s.createdAt)) === h.date && sameGroup(currentGroupOf(s), target));
+          if (byEntry) return byEntry.sex;
+        }
+        const byCurrent = cands.find((s) => sameGroup(currentGroupOf(s), target));
+        if (byCurrent) return byCurrent.sex;
+      }
+      return first.sex;
     };
     const enrolledInGroupAt = (s, G, dateISO) => {
       const entry = s.entryDate ?? isoFromTs(s.createdAt);
@@ -2137,7 +2173,7 @@
           }
           for (const h of allHistRows) {
             if (h.date <= cutoff || h.date > yearEnd) continue;
-            const sex = studentByName.get(h.studentName)?.sex ?? "M";
+            const sex = sexForMovement(h);
             const from = parseGroupLabel(h.fromGroup);
             const to = parseGroupLabel(h.toGroup);
             const key = `hist:${h.id}:${gSuffix}`;
@@ -3144,6 +3180,50 @@
         if (cuotaM > 0 && others >= cuotaM) return [r];
         return r.moraFrom ? [{ ...r, status: "En mora", payDate: null }] : [];
       });
+      // ---------- v28 (D2): edición SOLO de metadatos (espejo del
+      // servidor): la cobertura no cambió → las aplicaciones quedan
+      // intactas; solo se actualiza la fila y el sello de fecha. ------
+      if (args.keepApplications === true) {
+        const sameSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+        const oldConcepts = (() => { try { return JSON.parse(old.concepts ?? "[]"); } catch { return []; } })();
+        const selMonths = selected ? selected.map((s) => `${s.year}-${s.month}`) : null;
+        const oldMonths = oldApps.map((a) => `${a.year}-${a.month}`);
+        const pendingMora = args.pendingMora ?? [];
+        const moraSame = pendingMora.length === 0
+          || JSON.stringify(pendingMora.map((p) => `${p.originYear}-${p.originMonth}:${p.amount}`).sort())
+            === JSON.stringify(oldMora.map((p) => `${p.originYear}-${p.originMonth}:${p.amount}`).sort());
+        const coverageSame = (args.amountMonthly ?? old.amountMonthly) === old.amountMonthly
+          && (args.amountMora ?? 0) === (old.amountMora ?? 0)
+          && (args.amountExtra ?? 0) === (old.amountExtra ?? 0)
+          && sameSet(args.concepts, oldConcepts)
+          && (selMonths === null || JSON.stringify([...new Set(selMonths)].sort()) === JSON.stringify([...new Set(oldMonths)].sort()))
+          && moraSame;
+        if (coverageSame) {
+          updateRow("payments", args.paymentId, {
+            payDate: args.payDate, concepts: JSON.stringify(args.concepts),
+            uniformSub: args.uniformSub ?? null, method: args.method,
+            receiptLast4: args.receiptLast4 ?? null, receiptHolder: args.receiptHolder ?? null,
+            amountMonthly: old.amountMonthly, amountMora: old.amountMora ?? 0, amountExtra: old.amountExtra ?? 0,
+            note: args.note !== undefined ? (args.note ?? null) : (old.note ?? null),
+          });
+          if (args.payDate !== old.payDate) {
+            const ownMonths = new Set(oldApps.map((a) => `${a.year}-${a.month}`));
+            for (const r of msRowsRaw) {
+              if (r.status === "Pagado" && r.payDate === old.payDate && ownMonths.has(`${r.year}-${r.month}`)) {
+                updateRow("monthStatus", r.id, { payDate: args.payDate });
+              }
+            }
+            const ownMoraMonths = new Set(oldMora.map((p) => `${p.originYear}-${p.originMonth}`));
+            for (const r of msRowsRaw) {
+              if (r.moraTo === old.payDate && ownMoraMonths.has(`${r.year}-${r.month}`)) {
+                updateRow("monthStatus", r.id, { moraTo: args.payDate });
+              }
+            }
+            for (const mp of oldMora) updateRow("moraPayments", mp.id, { payDate: args.payDate });
+          }
+          return { paymentId: args.paymentId };
+        }
+      }
       const appliedOf = (y, m) => {
         const cuotaM = priceForMonthSA(history, y, m).cuota;
         const ms = msRows.find((r) => r.year === y && r.month === m);
@@ -3160,23 +3240,38 @@
       let plan = null;
       if (hasMonthly) {
         const cuotaTarget = priceForMonthSA(history, old.year, old.month).cuota;
-        if (selected) {
-          for (const s of selected) {
-            const cuotaM = priceForMonthSA(history, s.year, s.month).cuota;
-            if (cuotaM > 0 && appliedOf(s.year, s.month) >= cuotaM) {
-              throw new Error("Uno de los meses marcados ya está pagado por completo: no se puede cobrar dos veces. Desmárcalo y sigue.");
-            }
-          }
-        } else if (appliedOf(old.year, old.month) >= cuotaTarget && cuotaTarget > 0) {
-          throw new Error("La mensualidad de ese mes ya está pagada: no se puede cobrar dos veces. Otros conceptos sí se pueden cobrar.");
-        }
         monthlyMoney = args.amountMonthly ?? cuotaTarget;
         if (monthlyMoney <= 0) throw new Error("Escribe el monto de la mensualidad.");
-        plan = planForPaymentSA({
-          history, cobrosStart: String(settingsMap["cobros_start"] ?? "2026-10"), firstMonthStr,
-          appRows, msRows, studentId, targetYear: old.year, targetMonth: old.month,
-          amount: monthlyMoney, selected,
-        });
+        if (selected) {
+          // v28 (D2): los meses ya cubiertos por otros pagos salen de
+          // la selección en silencio y el reparto se queda dentro de
+          // ella; el sobrante sin meses se explica ANTES de tocar nada.
+          const effective = selected.filter((s) => {
+            const cuotaM = priceForMonthSA(history, s.year, s.month).cuota;
+            return !(cuotaM > 0 && appliedOf(s.year, s.month) >= cuotaM);
+          });
+          if (effective.length === 0) {
+            throw new Error("Todos los meses marcados ya están pagados por completo con otros pagos. Marca otros meses o quita el concepto de mensualidad.");
+          }
+          plan = planForPaymentSA({
+            history, cobrosStart: String(settingsMap["cobros_start"] ?? "2026-10"), firstMonthStr,
+            appRows, msRows, studentId, targetYear: old.year, targetMonth: old.month,
+            amount: monthlyMoney, selected: effective, confineToSelection: true,
+          });
+          const appliedSum = plan.applications.reduce((acc, a) => acc + a.amount, 0);
+          if (appliedSum < monthlyMoney) {
+            throw new Error(`Quedan RD$${(monthlyMoney - appliedSum).toLocaleString("en-US")} de mensualidad sin meses por cubrir: marca más meses o reduce el monto de mensualidad.`);
+          }
+        } else {
+          if (appliedOf(old.year, old.month) >= cuotaTarget && cuotaTarget > 0) {
+            throw new Error("La mensualidad de ese mes ya está pagada: no se puede cobrar dos veces. Otros conceptos sí se pueden cobrar.");
+          }
+          plan = planForPaymentSA({
+            history, cobrosStart: String(settingsMap["cobros_start"] ?? "2026-10"), firstMonthStr,
+            appRows, msRows, studentId, targetYear: old.year, targetMonth: old.month,
+            amount: monthlyMoney, selected,
+          });
+        }
       }
       // Reversión: fuera las aplicaciones y moras de ESTE pago, con su
       // reconciliación de estados de mes y sellos de mora.
@@ -4064,6 +4159,9 @@
     lastPushError: null,
     lastPushAt: 0,
     lastPullAt: 0,
+    // v28 (D1): último error de BAJADA (antes un fallo al bajar los
+    // perfiles se tragaba en silencio y las solicitudes «no existían»).
+    lastPullError: null,
     resumePromise: null,
   };
   // Lo que la interfaz muestra del estado de la nube en este equipo.
@@ -4074,6 +4172,11 @@
       active: cloud.sessionActiva,
       pending: dirty.size,
       lastError: cloud.lastPushError,
+      // v28 (D1): escrituras en cuarentena en este equipo (rechazadas
+      // de forma permanente por la nube): NO cuentan como pendientes
+      // (no bloquean la cola ni las bajadas) y la interfaz lo muestra.
+      quarantined: DB?.quarantined ? Object.keys(DB.quarantined).length : 0,
+      pullError: cloud.lastPullError,
       // S-5: cuántas claves traía la cola al cargar y cuántas quedaron
       // tras el auto-saneo (el trabajo real); null si aún no se cargó.
       queueSanitized: queueSanitizeReport,
@@ -5353,7 +5456,14 @@
           }
         }
         if (pruned) { scheduleSave(); notifyUiRefresh(); }
-      } catch { /* noop */ }
+        cloud.lastPullError = null;
+      } catch (e) {
+        // v28 (D1): antes este fallo se tragaba en silencio y las
+        // solicitudes de registro «no existían» en los demás equipos
+        // sin explicación. Ahora queda anotado y visible en el estado
+        // de sincronización (la bajada se reintenta sola).
+        cloud.lastPullError = "Cuentas: no se pudieron bajar las cuentas de la nube (" + (e?.message ?? "sin conexión") + "). Se reintenta solo.";
+      }
     }
     if (role === "Administradora") await pullAlerts();
     await Promise.all(jobs);
@@ -5535,6 +5645,44 @@
     if (key === "settings:general" || key === "calendarCategories:all") return 2;
     return 3;
   }
+  // ---------- v28 (D1): CUARENTENA de escrituras rechazadas ----------
+  // Una escritura que la nube rechaza de forma PERMANENTE (las reglas
+  // la niegan y la relectura confirma que la nube NO guarda nada más
+  // nuevo: no es un conflicto de marcas ni un fallo de red) no puede
+  // quedarse en la cabeza de la cola para siempre: bloqueaba las demás
+  // subidas y, con la sesión «a medio sincronizar», también las
+  // bajadas (auditoría 2026-12-05: sesiones de Administradora con la
+  // cola creciendo 5→7→9 y la píldora jamás en verde). Tras 3 rechazos
+  // permanentes la clave sale de la cola a la CUARENTENA de este
+  // equipo: el dato sigue guardado aquí, no cuenta como pendiente, no
+  // bloquea nada, la píldora lo dice con honestidad (cloudSyncInfo) y
+  // la clave se reintenta una vez por entrada (si las reglas se
+  // corrigen, se cura sola).
+  const PUSH_REJECT_LIMIT = 3;
+  let quarantineArmed = true; // se rearma al cerrar sesión
+  function notePushRejection(key, message) {
+    if (!DB.pushFails) DB.pushFails = {};
+    if (!DB.quarantined) DB.quarantined = {};
+    DB.pushFails[key] = (DB.pushFails[key] ?? 0) + 1;
+    if (DB.pushFails[key] >= PUSH_REJECT_LIMIT && dirty.has(key)) {
+      dirty.delete(key);
+      DB.quarantined[key] = { error: String(message ?? "la nube lo rechaza"), at: nowMs(), fails: DB.pushFails[key] };
+      delete DB.pushFails[key];
+      cloud.lastPushError = "Un cambio quedó en cuarentena en este equipo: la nube lo rechaza de forma permanente. Sigue guardado aquí, no bloquea lo demás y se reintenta al entrar.";
+      scheduleSave();
+      return true; // la clave salió de la cola: la pasada progresó
+    }
+    scheduleSave();
+    return false;
+  }
+  function requeueQuarantined() {
+    if (!DB.quarantined) DB.quarantined = {};
+    const keys = Object.keys(DB.quarantined);
+    if (keys.length === 0) return;
+    for (const k of keys) { dirty.add(k); if (DB.pushFails) delete DB.pushFails[k]; }
+    DB.quarantined = {};
+    scheduleSave();
+  }
   // Subida individual de UNA fila (la vía de siempre, usada cuando no
   // hay lotes o como reintento de un lote fallido).
   async function pushOneRow(en) {
@@ -5571,8 +5719,12 @@
           dirty.delete(key);
           return true;
         }
+        // v28 (D1): la nube NO guarda nada más nuevo y aun así niega
+        // la escritura: es un rechazo PERMANENTE (contrato con las
+        // reglas), no un conflicto. Cuenta para la cuarentena: a los
+        // 3 rechazos la clave sale de la cola sin bloquear a las demás.
         cloud.lastPushError = (map.col ?? table) + ": la nube rechazó la subida de un cambio y sigue pendiente en este equipo (no se perdió).";
-        return false;
+        return notePushRejection(key, e?.message);
       }
       // P22: la subida falló (red): la clave SE QUEDA en la cola, el
       // error queda anotado y la app muestra «sin subir».
@@ -5728,6 +5880,7 @@
             continue;
           }
           let resolved = true;
+          let quarantinedDel = false;
           if (map && tomb) {
             const docId = tomb.docId ?? null;
             if (docId) {
@@ -5753,7 +5906,16 @@
                     const snap = await ref.get().catch(() => null);
                     if (!snap?.exists || snap.data()?._deleted) { /* ya no está: resuelto */ }
                     else { tomb.updatedAt = nowMs(); await writeTomb(); }
-                  } catch { resolved = false; cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión"); }
+                  } catch (e2) {
+                    resolved = false;
+                    cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión");
+                    // v28 (D1): si el re-sello TAMBIÉN fue denegado por
+                    // permisos, es un rechazo permanente: cuenta para
+                    // la cuarentena como cualquier otra escritura.
+                    if (isPermissionError(e2)) {
+                      if (notePushRejection(key, e2?.message)) { resolved = true; quarantinedDel = true; }
+                    }
+                  }
                 }
                 else { resolved = false; cloud.lastPushError = "Borrado: " + (e?.message ?? "sin conexión"); }
               }
@@ -5771,7 +5933,9 @@
             dirty.delete(key); madeProgress = true;
             // I-2: la tumba ya confirmada en la nube se poda de la
             // foto local (antes crecían sin límite dentro de la base).
-            if (tomb) { const ti = DB.tombstones.indexOf(tomb); if (ti !== -1) DB.tombstones.splice(ti, 1); }
+            // v28: una tumba en CUARENTENA conserva su tumba: el
+            // borrado sigue debiéndose y se reintenta al entrar.
+            if (tomb && !quarantinedDel) { const ti = DB.tombstones.indexOf(tomb); if (ti !== -1) DB.tombstones.splice(ti, 1); }
           }
           continue;
         }
@@ -5817,7 +5981,14 @@
       cloud.pushing = false;
       pruneTombstones();
       scheduleSave();
-      if (dirty.size === 0) { cloud.lastPushError = null; cloud.lastPushAt = nowMs(); pushStalled = false; }
+      if (dirty.size === 0) {
+        cloud.lastPushAt = nowMs(); pushStalled = false;
+        // v28 (D1): cola vacía pero con cuarentena NO es «todo subió»:
+        // el aviso honesto se queda visible.
+        cloud.lastPushError = (DB.quarantined && Object.keys(DB.quarantined).length > 0)
+          ? "Hay cambios en cuarentena en este equipo: la nube los rechaza de forma permanente. Siguen guardados aquí y se reintentan al entrar."
+          : null;
+      }
       else {
         const resolved = keys.filter((k) => !dirty.has(k)).length;
         if (resolved === 0 && startSize > PUSH_BRAKE_LIMIT) {
@@ -6004,7 +6175,11 @@
       // Solo migra como Administradora si la nube aún no tiene la suya
       // (es la fundadora de este equipo y la nube está vacía: tope 1).
       try {
-        if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+        // v28 (D1): sin ingreso anónimo si el equipo ya guarda cuentas
+        // de la nube (la sesión anónima persistida bloqueaba la real).
+        const deviceHasCloudAccounts = DB.tables.users.some((u) => u.uid)
+          || DB.tables.sessions.some((s) => !s.cloudless);
+        if (!cloud.auth.currentUser && !deviceHasCloudAccounts) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
         const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
         founder = !f.exists;
       } catch { founder = false; }
@@ -6137,6 +6312,10 @@
     cloud.lastUser = localUser;
     cloud.lastRole = role;
     pushStalled = false; // el freno duro se rearma en cada entrada
+    // v28 (D1): las claves en cuarentena se reintentan UNA vez por
+    // entrada (si el rechazo era por las reglas y ya se corrigieron,
+    // la cola se cura sola; si no, vuelven a cuarentena sin bloquear).
+    if (quarantineArmed) { quarantineArmed = false; requeueQuarantined(); }
     try {
       const teacherRec = teacherRecordForUser(localUser.id);
       const clashesBeforePull = mergeClashSeen;
@@ -6467,6 +6646,18 @@
     cloud.resumePromise = (async () => {
       try {
         const au = await waitAuthUser(6000);
+        // v28 (D1): una sesión ANÓNIMA persistida (la dejaban los
+        // canjes y las comprobaciones de fundación al entrar con
+        // signInAnonymously) OCUPABA el lugar de la cuenta real: el
+        // uid jamás coincidía, la nube nunca se reanudaba en este
+        // equipo, la cola solo crecía y «Restablecer desde la nube»
+        // moría al instante en todos los equipos (auditoría
+        // 2026-12-05). Una sesión anónima no es la cuenta de nadie:
+        // se cierra y el hueco queda libre para la entrada real.
+        if (au?.isAnonymous) {
+          try { await cloud.auth.signOut(); } catch { /* noop */ }
+          return false;
+        }
         if (!au || au.uid !== localUser.uid) return false;
         const prof = await fetchProfile(au.uid);
         // Sin ficha en la nube: la cuenta fue eliminada (o nunca llegó);
@@ -6547,7 +6738,13 @@
     // se toca hasta restablecerla). El espejo local se crea desde el
     // canje si este equipo aún no lo tiene.
     try {
-      if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+      // v28 (D1): el ingreso anónimo SOLO se usa si este equipo no
+      // guarda cuentas de la nube: con una cuenta real guardada, la
+      // sesión anónima persistida secuestraba el hueco de Auth y la
+      // cuenta real ya no podía reanudar nunca (ver resumeCloudSession).
+      const deviceHasCloudAccounts = DB.tables.users.some((u) => u.uid)
+        || DB.tables.sessions.some((s) => !s.cloudless);
+      if (!cloud.auth.currentUser && !deviceHasCloudAccounts) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
       if (cloud.auth.currentUser) {
         const tryCanje = async (kind, burn) => {
           const ref = cloud.fs.collection("canjes").doc(await canjeIdFor(kind, username, args.password));
@@ -6651,7 +6848,11 @@
     // una pausa breve antes de declarar «no se pudo comprobar».
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        if (!cloud.auth.currentUser) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
+        // v28 (D1): sin ingreso anónimo si el equipo ya guarda cuentas
+        // de la nube (la sesión anónima persistida bloqueaba la real).
+        const deviceHasCloudAccounts = DB.tables.users.some((u) => u.uid)
+          || DB.tables.sessions.some((s) => !s.cloudless);
+        if (!cloud.auth.currentUser && !deviceHasCloudAccounts) { try { await cloud.auth.signInAnonymously(); } catch { /* noop */ } }
         if (!cloud.auth.currentUser) { if (attempt === 0) { await new Promise((r) => setTimeout(r, 800)); continue; } return null; }
         const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
         return f.exists === true;
@@ -6925,6 +7126,7 @@
     logout: async (args) => {
       const sess = DB.tables.sessions.find((s) => s.token === args.token);
       if (sess) deleteRow("sessions", sess.id);
+      quarantineArmed = true; // v28: la próxima entrada reintenta la cuarentena
       if (cloud.mode === "cloud") {
         cloud.sessionUid = null; cloud.sessionActiva = false;
         for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
@@ -7068,11 +7270,33 @@
       if (cloud.mode === "cloud" && target.uid) {
         const teacherRec = teacherId ? findRow("teachers", teacherId) : teacherRecordForUser(target.id);
         try {
+          // v28 (D1): la aprobación se escribe en DOS pasos. El
+          // primero lleva SOLO las claves de aprobación (estado,
+          // roles, grupos, teacherPick, updatedAt): es el conjunto
+          // que las reglas dejan escribir también a la Directora al
+          // aprobar. Antes todo iba en UNA escritura con el alcance
+          // completo (asignaturas, gruposTitular) y las reglas la
+          // rechazaban ENTERA: la aprobación de una Maestra por la
+          // Directora fallaba siempre con «revisa tu conexión»
+          // (auditoría 2026-12-05). El alcance va en el segundo paso,
+          // mejor-esfuerzo: si las reglas lo niegan, la cuenta YA
+          // quedó activa en todas partes y su alcance se completa en
+          // cuanto la administradora sincronice o se ajusten las
+          // reglas (propuesta v28) — nunca bloquea la aprobación.
+          const scope = args.role === "Maestra" ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] };
           await writeProfile(target.uid, {
             estado: "activa", roles: [args.role], teacherPick: null,
-            ...(args.role === "Maestra" ? profileScopeFields(teacherRec) : { grupos: [], asignaturas: [], gruposTitular: [] }),
-            updatedAt: nowMs(),
+            grupos: scope.grupos, updatedAt: nowMs(),
           });
+          if (args.role === "Maestra") {
+            try {
+              await writeProfile(target.uid, {
+                asignaturas: scope.asignaturas, gruposTitular: scope.gruposTitular, updatedAt: nowMs(),
+              });
+            } catch {
+              cloud.lastPullError = "La cuenta quedó aprobada; su alcance de maestra (asignaturas y grupos titulares) no subió en este intento y se completa al sincronizar.";
+            }
+          }
         } catch {
           // P22: la nube no aceptó la aprobación: se revierte lo local
           // para que este equipo no mienta (antes quedaba aprobada solo
@@ -7370,6 +7594,11 @@
       }
       DB.tombstones = [];
       dirty.clear();
+      // v28 (D1): el restablecimiento adopta la nube tal cual: la
+      // cuarentena y los conteos de rechazo de este equipo se vacían
+      // con el resto del estado local descartado.
+      DB.quarantined = {};
+      DB.pushFails = {};
       // S-3: bajada COMPLETA de verdad — las marcas de agua se limpian
       // ANTES de bajar (con marcas altas, el «restablecimiento» bajaba
       // solo el delta reciente y dejaba las tablas casi vacías) y el
