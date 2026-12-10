@@ -9,7 +9,7 @@
 // versión nueva si el nombre de la caché cambia; si no, puede seguir
 // usando la versión vieja indefinidamente.
 //
-// Estrategia (mge-v31, blindaje de diseño; caché mge-v34):
+// Estrategia (mge-v31, blindaje de diseño; caché mge-v35):
 //   · El PAQUETE (bundle JS y la hoja de estilos, ambos con hash en el
 //     nombre) se PRECARGA al instalar y se sirve CACHÉ PRIMERO: su
 //     nombre cambia con cada versión, así que lo guardado es siempre
@@ -24,8 +24,8 @@
 //     firebase-config) van RED PRIMERO con respaldo en caché: un
 //     arreglo llega en cuanto el equipo vuelve a tener internet, y sin
 //     conexión la app abre al instante desde la copia guardada.
-const CACHE = "mge-v34";
-const CORE = ["./", "./index.html", "./manifest.json", "./assets/index-7g517pq8.js", "./assets/index-pcyewvap.css", "./icon-192.png", "./icon-512.png"];
+const CACHE = "mge-v35";
+const CORE = ["./", "./index.html", "./manifest.json", "./assets/index-bhttbk68.js", "./assets/index-pcyewvap.css", "./icon-192.png", "./icon-512.png"];
 // Activos con hash en el nombre: inmutables por versión.
 const HASHED_ASSET = /\/assets\/index-[^/]+\.(?:js|css)$/;
 
