@@ -830,6 +830,14 @@
     if (saveTimer) return;
     saveTimer = setTimeout(() => { saveTimer = null; void persistDb(); }, 120);
   }
+  // mge-v34: persistencia inmediata para hechos de identidad (adopción
+  // de uid, huella nueva, salida): si la app se cierra en el acto, la
+  // foto no puede resucitar la identidad/clave anterior al reabrir.
+  function persistDbNow() {
+    if (!DB) return;
+    try { localStorage.setItem(LS_KEY, JSON.stringify({ ...DB, pending: [...dirty] })); } catch { /* sin espacio */ }
+    void persistDb();
+  }
   async function persistDb() {
     if (!DB) return;
     // LIMPIEZA REANUDABLE (mge-v13): la cola de subida viaja DENTRO de la
@@ -1966,14 +1974,21 @@
     return `${s.slice(0, 4)}-${s.slice(4)}`;
   }
   const normalizeRecoveryCode = (code) => String(code ?? "").toUpperCase().replace(/[\s-]+/g, "");
-  async function generateRecoverySetLocal(userId) {
+  async function generateRecoverySetLocal(userId, username = null) {
     DB.tables.recoveryCodes = DB.tables.recoveryCodes.filter((c) => c.userId !== userId);
     const plains = [];
     for (let i = 0; i < 6; i++) {
       const plain = newRecoveryCodePlain();
       const salt = newSalt();
       const hash = await hashPassword(normalizeRecoveryCode(plain), salt);
-      insertRow("recoveryCodes", { userId, salt, hash, usedAt: null, createdAt: nowMs() });
+      // mge-v34: la DIRECCIÓN del canje de nube de cada código (su
+      // huella, jamás el texto plano) queda guardada en este equipo.
+      // Si el juego nace sin sesión activa (solo local) y luego se
+      // canjea uno aquí mismo, tras cruzar el puente los códigos
+      // restantes se confirman en la nube por su dirección, aunque el
+      // texto plano ya no exista en ninguna parte.
+      const canjeId = username ? await canjeIdFor("rec", username, normalizeRecoveryCode(plain)) : null;
+      insertRow("recoveryCodes", { userId, salt, hash, usedAt: null, createdAt: nowMs(), ...(canjeId ? { canjeId } : {}) });
       plains.push(plain);
     }
     scheduleSave();
@@ -1995,13 +2010,13 @@
         // pisa el que la administradora generó en otro). Solo se
         // escribe cuando a la nube le FALTA el juego: ese era el
         // empuje fallido que esta sanación repara.
-        const snap = await cloud.fs.collection("credenciales").doc(username).get();
+        const snap = await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).get(), 15000);
         const theirs = snap?.exists && Array.isArray(snap.data().recovery) ? snap.data().recovery : null;
         if (theirs !== null && theirs.length > 0) return true;
       }
-      await cloud.fs.collection("credenciales").doc(username).set(
+      await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).set(
         { recovery: mine, updatedAt: nowMs() }, { merge: true },
-      );
+      ), 15000);
       return true;
     } catch { /* sin red o sin permiso: el juego local sigue valiendo en este equipo */ return false; }
   }
@@ -2047,9 +2062,37 @@
   // de línea. El documento solo dice a qué cuenta pertenece el canje y
   // si ya se usó; usarlo lo quema (usedAt) en el acto.
   const canjeIdFor = (kind, username, secret) => sha256Hex(`${kind}|${username}|${secret}`);
+  async function createCanjeById(id, fields) {
+    const ref = cloud.fs.collection("canjes").doc(id);
+    // mge-v34: un canje «app» OBSOLETO en la misma dirección (atado a
+    // una identidad anterior, p. ej. la misma contraseña puesta tras
+    // una re-fundación) envenenaba la rotación: el set() caía como
+    // update y las reglas solo dejan tocar usedAt -> permission-denied
+    // y el puente moría. Si ya existe idéntico se reutiliza; si es
+    // «app» y apunta a otra identidad/correo, se borra (las reglas lo
+    // dejan a cualquier firmado) y se crea fresco.
+    try {
+      const prev = await withWriteTimeout(ref.get(), 15000);
+      if (prev.exists) {
+        const c = prev.data();
+        const same = c.username === fields.username && c.kind === fields.kind
+          && (c.uid ?? null) === (fields.uid ?? null) && !c.usedAt
+          && (fields.authEmail ? c.authEmail === fields.authEmail : true);
+        if (same) return id;
+        if (fields.kind === "app" || fields.kind === "rec") {
+          try { await withWriteTimeout(ref.delete(), 15000); } catch { /* el set dirá la causa */ }
+        }
+      }
+    } catch (e) {
+      if (errCode(e) === "local-timeout" || errCode(e) === "unavailable") throw e;
+      /* sin lectura: se intenta crear y el error real manda */
+    }
+    await withWriteTimeout(ref.set(fields), 15000);
+    return id;
+  }
   async function createCanje(kind, username, user, secret, authEmail = null) {
     const id = await canjeIdFor(kind, username, secret);
-    await cloud.fs.collection("canjes").doc(id).set({
+    return createCanjeById(id, {
       username, uid: user.uid ?? null, name: user.name ?? username,
       roles: parseArr(user.roles), kind, usedAt: null,
       // mge-v33: el correo Auth VIGENTE de la cuenta (la gemela «.f»
@@ -2060,7 +2103,6 @@
       ...(authEmail ? { authEmail } : {}),
       createdAt: nowMs(), updatedAt: nowMs(),
     });
-    return id;
   }
   // mge-v33: ¿el marcador de fundación vive en OTRA identidad que la
   // de la fila local? Es la firma del equipo DIVERGIDO tras una
@@ -2094,6 +2136,34 @@
         await createCanje("rec", username, user, normalizeRecoveryCode(plain));
       }
       return true;
+    } catch { return false; }
+  }
+  // mge-v34: confirma en la nube el juego que nació SOLO en este equipo
+  // (generado sin sesión activa y canjeado aquí mismo): las huellas en
+  // «credenciales» y un canje por código creado por su DIRECCIÓN
+  // guardada (el texto plano ya no existe). Solo corre con la sesión
+  // de nube ya probada; al lograrlo se apaga la marca de pendiente.
+  async function syncRecoverySetToCloud(user) {
+    if (cloud.mode !== "cloud" || !cloud.fs || !user?.username) return false;
+    try {
+      const okDoc = await pushRecoveryToDoc(user.username, user.id, false);
+      let okCanjes = true;
+      for (const row of DB.tables.recoveryCodes.filter((c) => c.userId === user.id)) {
+        if (!row.canjeId) continue;
+        try {
+          await createCanjeById(row.canjeId, {
+            username: user.username, uid: user.uid ?? null, name: user.name ?? user.username,
+            roles: ["Administradora"], kind: "rec", usedAt: row.usedAt ?? null,
+            createdAt: row.createdAt ?? nowMs(), updatedAt: nowMs(),
+          });
+        } catch { okCanjes = false; }
+      }
+      const ok = okDoc && okCanjes;
+      if (ok && DB.recoverySyncPending === user.username) {
+        delete DB.recoverySyncPending;
+        scheduleSave();
+      }
+      return ok;
     } catch { return false; }
   }
 
@@ -4340,6 +4410,12 @@
     fb: null, auth: null, fs: null,
     sessionUid: null,       // uid de Firebase Auth de la sesión del equipo
     sessionActiva: false,   // la cuenta está aprobada (puede sincronizar)
+    // mge-v34: «activa» solo con identidad PROBADA (ficha vigente,
+    // marcador si es la fundadora y una escritura aceptada por la
+    // nube). verifiedUid es la identidad que pasó la sonda;
+    // activationCause guarda en llano por qué NO está activa.
+    verifiedUid: null,
+    activationCause: null,
     lastUser: null,         // última cuenta que entró (para resincronizar)
     lastRole: null,
     unsubs: [],
@@ -4364,11 +4440,31 @@
   };
   // Lo que la interfaz muestra del estado de la nube en este equipo.
   function cloudSyncInfo() {
+    // mge-v34: activa SOLO si la identidad viva es la que pasó la
+    // sonda de escritura. Si el hueco de Auth se vació o cambió tras
+    // activarse, el Diagnóstico dice NO activa en el acto — jamás la
+    // falsa «activa ✅» del incidente (la nube rechazaba todo).
+    const au = cloud.auth?.currentUser;
+    const effectiveActive = cloud.mode === "cloud" && cloud.sessionActiva
+      && !!au && !au.isAnonymous && cloud.verifiedUid === au.uid;
+    const cause = effectiveActive ? null
+      : (cloud.activationCause?.message
+        ?? DB?.bridgeDiag?.message
+        ?? (cloud.sessionActiva && !au
+          ? "Este equipo no tiene sesión de Firebase Auth (venció o se cerró): la sincronización está apagada hasta volver a entrar."
+          : null));
     return {
       configured: cloudConfigured(),
       mode: cloud.mode,
-      active: cloud.sessionActiva,
+      active: effectiveActive,
       pending: dirty.size,
+      // mge-v34: el cambio sin subir atascado siempre lleva su causa
+      // visible (puente que no cruzó, identidad sin derechos…), nunca
+      // un «Sin subir (1)» mudo para siempre.
+      pendingReason: dirty.size > 0 && !effectiveActive
+        ? (DB?.bridgeDiag?.message ?? cause
+          ?? "La sesión de nube no está activa en este equipo: los cambios quedan guardados aquí y se subirán al reconectar.")
+        : null,
       lastError: cloud.lastPushError,
       // v29 (MANDATO 1): el diagnóstico REAL de este equipo — últimos
       // fallos de nube con su código verdadero, la cuarentena con el
@@ -4381,7 +4477,11 @@
         fails: q.fails ?? 0, collection: q.collection ?? "", docId: q.docId ?? "",
       })) : [],
       auth: {
-        activa: cloud.sessionActiva,
+        activa: effectiveActive,
+        // mge-v34: identidad probada con escritura aceptada y, si no,
+        // la causa en llano para el Diagnóstico.
+        verified: effectiveActive,
+        cause,
         diverged: DB?.authDiag?.diverged === true,
         divergedCode: DB?.authDiag?.code ?? null,
         resumeReason: cloud.lastResume?.reason ?? null,
@@ -4460,8 +4560,15 @@
   // equipo lo recalcule al entrar sin guardar estado, y para que cada
   // contraseña tenga SU gemela: un intento de puente cortado a mitad
   // con una clave jamás bloquea el siguiente intento con otra clave.
-  const refoundEmailFor = async (username, secret) => {
-    const tag = (await sha256Hex(`refundacion|${username}|${secret}`)).slice(0, 10);
+  const refoundEmailFor = async (username, secret, variant = 0) => {
+    // mge-v34: variantes acotadas de la gemela. La variante 0 es la de
+    // siempre; si esa cuenta ya existe con OTRA contraseña de Auth
+    // (nació con una clave y rotó en sesión activa, o un intento a
+    // medias la dejó así), el puente prueba la siguiente variante y
+    // crea una gemela fresca en vez de morir con [cuenta-gemela] —
+    // esa fue la firma del teléfono el 2026-12-10 (10:08).
+    const seed = variant > 0 ? `refundacion|${username}|${secret}|v${variant}` : `refundacion|${username}|${secret}`;
+    const tag = (await sha256Hex(seed)).slice(0, 10);
     return `${username}.f${tag}@${(window.MGE_FIREBASE_CONFIG?.authDomain || "mge.local")}`;
   };
 
@@ -4494,20 +4601,180 @@
     };
     if (row) { Object.assign(row, fields); row.updatedAt = data.updatedAt ?? row.updatedAt ?? nowMs(); }
     else { row = insertRow("users", { ...fields, updatedAt: data.updatedAt ?? nowMs() }); dirty.delete(`users:${row.id}`); }
+    // mge-v34: jamás dos espejos de la misma cuenta en este equipo.
+    row = fuseLocalUserDuplicates(data.username, row.id) ?? row;
     scheduleSave();
     return row;
   }
   async function fetchProfile(uid) {
-    const snap = await cloud.fs.collection("usuarios").doc(uid).get();
+    const snap = await withWriteTimeout(cloud.fs.collection("usuarios").doc(uid).get(), 15000);
     if (!snap.exists) return null;
     return { uid, data: snap.data() };
   }
   async function writeProfile(uid, fields) {
-    await cloud.fs.collection("usuarios").doc(uid).set(fields, { merge: true });
+    await withWriteTimeout(cloud.fs.collection("usuarios").doc(uid).set(fields, { merge: true }), 15000);
   }
   async function listProfiles() {
-    const snap = await cloud.fs.collection("usuarios").get();
+    const snap = await withWriteTimeout(cloud.fs.collection("usuarios").get(), 15000);
     return snap.docs.map((d) => ({ uid: d.id, data: d.data() }));
+  }
+  // mge-v34: una sola fila local por cuenta. Un espejo duplicado viejo
+  // (uid y huella anteriores) resucitaba la contraseña anterior en un
+  // equipo ya usado tras el rescate: al adoptar la identidad vigente
+  // se fusionan los duplicados y la fila vieja desaparece.
+  function fuseLocalUserDuplicates(username, keepId = null) {
+    const rows = DB.tables.users.filter((u) => u.username === username);
+    if (rows.length < 2) return rows[0] ?? null;
+    const kept = (keepId != null ? rows.find((u) => u.id === keepId) : null)
+      ?? [...rows].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id - b.id)[0];
+    for (const other of rows) {
+      if (other.id === kept.id) continue;
+      for (const s of DB.tables.sessions) if (s.userId === other.id) s.userId = kept.id;
+      const keptCodes = DB.tables.recoveryCodes.some((c) => c.userId === kept.id);
+      for (const c of DB.tables.recoveryCodes) {
+        if (c.userId === other.id && !keptCodes) c.userId = kept.id;
+      }
+      DB.tables.recoveryCodes = DB.tables.recoveryCodes.filter((c) => c.userId !== other.id);
+      for (const t of DB.tables.teachers) if (t.userId === other.id && !kept.teacherId) t.userId = kept.id;
+      for (const m of DB.tables.staffMembers) if (m.userId === other.id) m.userId = kept.id;
+      DB.tables.users.splice(DB.tables.users.indexOf(other), 1);
+    }
+    scheduleSave();
+    return kept;
+  }
+  // mge-v34: «activa ✅» solo con identidad PROBADA. La bandera local
+  // no basta: la ficha vigente debe ser de esta cuenta, estar activa,
+  // tener el rol de la sesión, el marcador debe apuntar a esta
+  // identidad si es la fundadora, y una escritura inocua debe ser
+  // ACEPTADA por la nube (sonda). Si algo falla, la causa queda en
+  // llano para el Diagnóstico y la sesión NO se dice activa.
+  async function verifyCloudIdentity(candidate, role) {
+    const fail = (reason, code, message) => ({ ok: false, reason, code, message });
+    if (cloud.mode !== "cloud" || !cloud.fs || !cloud.auth) {
+      return fail("sin-modo-nube", "sin-modo-nube", "Este equipo no tiene la nube configurada: la sesión es solo local.");
+    }
+    const au = cloud.auth.currentUser;
+    if (!au) return fail("sin-usuario-en-firebase-auth", "sin-usuario-en-firebase-auth",
+      "Este equipo no tiene sesión de Firebase Auth (venció o se cerró): la sincronización está apagada hasta volver a entrar.");
+    if (au.isAnonymous) return fail("sesion-anonima", "sesion-anonima",
+      "El hueco de acceso lo ocupa una firma temporal, no tu cuenta: la sincronización está apagada hasta volver a entrar.");
+    if (candidate?.uid && au.uid !== candidate.uid) return fail("firebase-auth-es-de-otra-cuenta", "firebase-auth-es-de-otra-cuenta",
+      "La sesión de Firebase Auth de este equipo es de otra identidad: la sincronización está apagada hasta volver a entrar con tu cuenta.");
+    let prof = null;
+    try { prof = await fetchProfile(au.uid); }
+    catch (e) { return fail("error-al-leer-la-ficha", errCode(e), `No se pudo comprobar tu ficha en la nube: ${errText(e)}`); }
+    if (!prof) return fail("la-cuenta-ya-no-existe-en-la-nube", "la-cuenta-ya-no-existe-en-la-nube",
+      "Esta identidad ya no tiene ficha en la nube (la cuenta se movió a otra identidad): la sincronización está apagada.");
+    if (candidate?.username && prof.data.username !== candidate.username) return fail("ficha-de-otra-cuenta", "ficha-de-otra-cuenta",
+      "La ficha de la nube de esta identidad es de otra cuenta: la sincronización está apagada.");
+    if (prof.data.estado !== "activa") return fail("cuenta-pendiente", "cuenta-pendiente",
+      "Tu cuenta aún no está aprobada en la nube: la sincronización está apagada.");
+    const roles = Array.isArray(prof.data.roles) ? prof.data.roles : [];
+    if (role && !roles.includes(role)) return fail("identidad-sin-derechos", "identidad-sin-derechos",
+      `La ficha de la nube de esta identidad no tiene el rol ${role}: la nube rechaza sus escrituras y la sincronización está apagada.`);
+    if (roles.includes("Administradora")) {
+      let marker;
+      try {
+        const f = await withWriteTimeout(cloud.fs.collection("ajustes").doc("fundacion").get(), 15000);
+        marker = f.exists ? (f.data().uid ?? null) : null;
+      } catch (e) {
+        return fail("no-se-pudo-comprobar-el-marcador", errCode(e),
+          `No se pudo comprobar el marcador de fundación en la nube: ${errText(e)}`);
+      }
+      if (marker === null) {
+        // Autocuración conocida: sin marcador, la fundadora lo crea.
+        try {
+          await withWriteTimeout(cloud.fs.collection("ajustes").doc("fundacion").set({ uid: au.uid, createdAt: nowMs() }), 15000);
+        } catch (e) {
+          return fail("identidad-sin-derechos", errCode(e),
+            `La nube rechazó crear el marcador de fundación con esta identidad: ${errText(e)}`);
+        }
+      } else if (marker !== au.uid) {
+        return fail("marcador-en-otra-identidad", "marcador-en-otra-identidad",
+          "Este equipo quedó divergido: la fundación de la nube vive en otra identidad (otro equipo ya se re-fundó). La sincronización está apagada hasta reconectar con el procedimiento de rescate.");
+      }
+    }
+    // Identidad ya probada en este equipo y sin cambios desde
+    // entonces (misma ficha, mismo marcador): la sonda no se repite
+    // en cada reanudación — una ronda sin ediciones escribe CERO.
+    const lastV = DB?.lastVerifiedCloud;
+    if (lastV && lastV.uid === au.uid && lastV.username === prof.data.username
+      && (lastV.profileUpdatedAt ?? null) === (prof.data.updatedAt ?? null)
+      && JSON.stringify(lastV.roles ?? []) === JSON.stringify(roles)) {
+      return { ok: true, uid: au.uid, profile: prof, roles, profileUpdatedAt: prof.data.updatedAt ?? null };
+    }
+    // Sonda de escritura aceptada: sin esto, jamás «activa».
+    const probeAt = nowMs();
+    try {
+      if (roles.includes("Administradora")) {
+        await withWriteTimeout(cloud.fs.collection("credenciales").doc(prof.data.username)
+          .set({ updatedAt: probeAt }, { merge: true }), 10000);
+      } else {
+        await withWriteTimeout(cloud.fs.collection("usuarios").doc(au.uid)
+          .set({ updatedAt: probeAt }, { merge: true }), 10000);
+      }
+    } catch (e) {
+      return fail("identidad-sin-derechos", errCode(e),
+        `La nube rechazó la escritura de prueba de esta identidad (${errCode(e)}): no tiene derechos de sincronización.`);
+    }
+    return {
+      ok: true, uid: au.uid, profile: prof, roles,
+      profileUpdatedAt: roles.includes("Administradora") ? (prof.data.updatedAt ?? null) : probeAt,
+    };
+  }
+  async function activateCloudSession(localUser, role) {
+    const v = await verifyCloudIdentity(
+      { username: localUser?.username, uid: localUser?.uid ?? cloud.auth?.currentUser?.uid }, role);
+    if (v.ok) {
+      cloud.sessionUid = v.uid;
+      cloud.sessionActiva = true;
+      cloud.verifiedUid = v.uid;
+      cloud.activationCause = null;
+      cloud.lastResume = { ok: true, at: nowMs() };
+      DB.lastVerifiedCloud = {
+        username: localUser?.username, uid: v.uid, at: nowMs(),
+        profileUpdatedAt: v.profileUpdatedAt ?? null, roles: v.roles ?? [],
+      };
+      if (DB.bridgeDiag && DB.bridgeDiag.username === localUser?.username) delete DB.bridgeDiag;
+      scheduleSave();
+    } else {
+      cloud.sessionActiva = false;
+      cloud.verifiedUid = null;
+      cloud.activationCause = v;
+      cloud.lastResume = { ok: false, reason: v.reason, code: v.code, at: nowMs() };
+      noteSyncDiag({ via: "activacion", collection: "usuarios", docId: cloud.auth?.currentUser?.uid ?? "", code: v.code, message: v.message });
+    }
+    return v;
+  }
+  // mge-v34: revocación de canjes «app» obsoletos. La contraseña
+  // anterior de una cuenta rescatada seguía entrando por su canje
+  // «app» viejo (nadie conoce la clave anterior para calcular su
+  // dirección y borrarlo al cambiarla). La administradora sí puede
+  // LISTAR los canjes: conserva el vigente de cada cuenta (uid de su
+  // ficha actual, el más reciente) y borra los demás «app».
+  async function cleanupStaleAppCanjes() {
+    if (cloud.mode !== "cloud" || !cloud.fs || !cloud.sessionActiva) return;
+    try {
+      const profiles = await listProfiles();
+      const uidByUsername = new Map(profiles.map((p) => [p.data.username, p.uid]));
+      const snap = await withWriteTimeout(cloud.fs.collection("canjes").get(), 15000);
+      const byUser = new Map();
+      for (const d of snap.docs) {
+        const c = d.data();
+        if (c.kind !== "app" || !c.username) continue;
+        if (!byUser.has(c.username)) byUser.set(c.username, []);
+        byUser.get(c.username).push({ id: d.id, ...c });
+      }
+      for (const [username, list] of byUser) {
+        const currentUid = uidByUsername.get(username);
+        const sorted = [...list].sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0));
+        const keep = sorted.find((c) => currentUid && c.uid === currentUid) ?? null;
+        for (const c of list) {
+          if (keep && c.id === keep.id) continue;
+          try { await withWriteTimeout(cloud.fs.collection("canjes").doc(c.id).delete(), 10000); } catch { /* la próxima pasada */ }
+        }
+      }
+    } catch { /* sin red o sin permiso: la validación al entrar sigue cerrando la clave vieja */ }
   }
   // Alcance de una maestra para las reglas de la nube (P5/P6): sus grupos
   // (todos, para acotar estudiantes/asistencia), SOLO los de TITULAR
@@ -5725,7 +5992,7 @@
     const wm = (!forceFull && !myGroups && map.table !== "reminderAcks" && getSettingsMap()["cloud_synced_once"] === "1")
       ? (pullWm[map.table] ?? 0) : 0;
     if (wm > 0) q = q.where("updatedAt", ">", wm - 60000);
-    const snap = await q.get();
+    const snap = await withWriteTimeout(q.get(), 20000);
     let changed = false;
     const seen = new Set();
     // Claves naturales vistas en ESTA bajada (para la poda de ejemplo
@@ -5777,7 +6044,21 @@
   }
   async function pullAll(role, teacherRec, forceFull = false) {
     if (cloud.mode !== "cloud") return { errors: [{ collection: "(nube)", code: "sin-modo-nube", message: "La nube no está activa en este equipo." }] };
-    if (!cloudIdentityReady()) return { errors: [], deferred: true };
+    // mge-v34: la bajada exige la identidad PROBADA (la misma guarda
+    // que el empuje desde v32, ahora también para bajar): sin ella se
+    // difiere en silencio, sin ráfaga de permission-denied por
+    // colección en el registro (teléfono, 09:09 y 10:27).
+    const au = cloud.auth?.currentUser;
+    if (!cloud.sessionActiva || !cloudIdentityReady() || cloud.verifiedUid !== au?.uid) {
+      return { errors: [], deferred: true };
+    }
+    // mge-v34: si la identidad cambia a mitad de la bajada (refresco,
+    // salida, desalojo), la pasada se difiere en silencio: los
+    // rechazos de una identidad que ya no es la probada no se anotan.
+    const pullUid = au.uid;
+    const identityStill = () => cloud.auth?.currentUser?.uid === pullUid
+      && cloud.verifiedUid === pullUid && cloud.sessionActiva;
+    let deferredMid = false;
     const myGroups = role === "Maestra" ? gruposForProfile(teacherRec) : null;
     const jobs = [];
     // v29: los fallos de BAJADA ya no se tragan en silencio por
@@ -5786,8 +6067,10 @@
     // usa para no fingir éxito con las tablas vacías).
     const pullErrors = [];
     const notePullErr = (collection) => (e) => {
+      if (!identityStill()) { deferredMid = true; return; }
+      // mge-v34: los errores se recogen y se anota UNA sola línea al
+      // final de la pasada, no una por colección.
       pullErrors.push({ collection, code: errCode(e), message: String(e?.message ?? "") });
-      noteSyncDiag({ via: "pull", collection, code: errCode(e), message: e?.message ?? "" });
     };
     let studentCloudIds = null; // ids de «estudiantes» vistos en la nube
     let studentSeenKeys = null; // claves naturales vistas en la nube
@@ -5810,9 +6093,10 @@
       if ((role === "Directora" || role === "Coordinadora") && map.col === "personal") continue;
       pushJob(map, myGroups);
     }
+    if (!identityStill()) { await Promise.all(jobs); return { errors: [], deferred: true }; }
     // Ajustes y categorías (documentos únicos).
     try {
-      const aj = await cloud.fs.collection("ajustes").doc("general").get();
+      const aj = await withWriteTimeout(cloud.fs.collection("ajustes").doc("general").get(), 15000);
       if (aj.exists) {
         const data = aj.data();
         if ((data.updatedAt ?? 0) > (getSettingsMap()["__cloud_updated"] ? Number(getSettingsMap()["__cloud_updated"]) : 0)) {
@@ -5831,7 +6115,7 @@
     // B6: la configuración del año escolar baja de su propio documento
     // (ajustes/anoEscolar), con la regla de siempre: gana el más reciente.
     try {
-      const ano = await cloud.fs.collection("ajustes").doc("anoEscolar").get();
+      const ano = await withWriteTimeout(cloud.fs.collection("ajustes").doc("anoEscolar").get(), 15000);
       if (ano.exists) {
         const data = ano.data();
         const row = DB.tables.settings.find((r) => r.key === "school_year_config");
@@ -5843,7 +6127,7 @@
       }
     } catch (e) { notePullErr("ajustes/anoEscolar")(e); }
     try {
-      const cat = await cloud.fs.collection("categorias").doc("lista").get();
+      const cat = await withWriteTimeout(cloud.fs.collection("categorias").doc("lista").get(), 15000);
       if (cat.exists) {
         const data = cat.data();
         const names = Array.isArray(data.names) ? data.names : [];
@@ -5861,7 +6145,7 @@
         }
       }
     } catch (e) { notePullErr("categorias")(e); }
-    if (role === "Administradora" || role === "Directora") {
+    if ((role === "Administradora" || role === "Directora") && identityStill()) {
       try {
         const profiles = await listProfiles();
         // mge-v33 (todas las cuentas): si una cuenta cruzó el puente
@@ -5932,11 +6216,11 @@
         // de sincronización (la bajada se reintenta sola).
         cloud.lastPullError = "Cuentas: no se pudieron bajar las cuentas de la nube: " + errText(e) + ". Se reintenta solo.";
         pullErrors.push({ collection: "usuarios", code: errCode(e), message: String(e?.message ?? "") });
-        noteSyncDiag({ via: "pull", collection: "usuarios", code: errCode(e), message: e?.message ?? "" });
       }
     }
-    if (role === "Administradora") await pullAlerts();
+    if (role === "Administradora" && identityStill()) await pullAlerts();
     await Promise.all(jobs);
+    if (deferredMid || !identityStill()) return { errors: [], deferred: true };
     cloud.lastPullAt = nowMs();
     // P22: la primera bajada SUSTITUYE al ejemplo: si este equipo sigue en
     // modo ejemplo y la nube ya tiene estudiantes, los de ejemplo que la
@@ -5974,9 +6258,17 @@
     if (studentCloudIds && studentCloudIds.size > 0 && getSettingsMap()["cloud_synced_once"] !== "1") {
       setSetting("cloud_synced_once", "1");
     }
-    if (pullErrors.length > 0 && !cloud.lastPullError) {
+    if (pullErrors.length > 0) {
       const f0 = pullErrors[0];
-      cloud.lastPullError = `Bajada: ${pullErrors.length} colección(es) no bajaron (${f0.collection}: ${f0.code}). Se reintenta solo; el detalle está en el Diagnóstico de sincronización.`;
+      if (!cloud.lastPullError) {
+        cloud.lastPullError = `Bajada: ${pullErrors.length} colección(es) no bajaron (${f0.collection}: ${f0.code}). Se reintenta solo; el detalle está en el Diagnóstico de sincronización.`;
+      }
+      // Una sola línea clara por pasada (mge-v34).
+      noteSyncDiag({
+        via: "pull", collection: pullErrors.map((e) => e.collection).join(", "),
+        code: f0.code,
+        message: `La bajada no pudo leer ${pullErrors.length} colección(es) (${pullErrors.map((e) => e.collection).join(", ")}): ${f0.message}`,
+      });
     }
     // mge-v31 (B): con la foto de la nube ya fusionada en la tabla,
     // las aplicaciones de pago duplicadas del mismo (pago, mes) —
@@ -6116,9 +6408,13 @@
       // Antirruido: el mismo fallo (vía + colección + código) no se
       // anota dos veces en menos de 60 s (las pasadas reintentan en
       // bucle y el registro debe seguir siendo legible).
-      const last = DB.syncDiag[DB.syncDiag.length - 1];
-      if (last && last.via === entry.via && last.collection === entry.collection
-        && last.code === entry.code && (nowMs() - (last.at ?? 0)) < 60000) return;
+      // mge-v34: también si el mismo fallo ya está en las últimas
+      // líneas (antes solo se comparaba con la última y una ráfaga
+      // alternada llenaba el registro igual).
+      const dup = DB.syncDiag.slice(-12).some((d) => d.via === entry.via
+        && d.collection === entry.collection && d.code === entry.code
+        && (nowMs() - (d.at ?? 0)) < 60000);
+      if (dup) return;
       DB.syncDiag.push({
         at: nowMs(), via: String(entry.via ?? "push"), collection: String(entry.collection ?? ""),
         docId: String(entry.docId ?? ""), key: String(entry.key ?? ""),
@@ -6309,7 +6605,7 @@
     // Auth, la subida se difiere en silencio en vez de anotar cada
     // escritura rechazada como fallo (la cola queda intacta y la
     // siguiente señal la reintenta con la sesión lista).
-    if (!cloudIdentityReady()) return;
+    if (!cloudIdentityReady() || cloud.verifiedUid !== cloud.auth?.currentUser?.uid) return;
     if (dirty.size === 0) return;
     if (pushStalled) {
       // Freno duro puesto: la subida automática no reintenta en
@@ -6322,6 +6618,13 @@
     cloud.pushing = true;
     const keys = [...dirty].sort((a, b) => pushPriority(a) - pushPriority(b)).slice(0, PUSH_PASS_BUDGET);
     let madeProgress = false;
+    // mge-v34 (cortacircuitos): si la conexión está trabada
+    // (local-timeout / unavailable / cuota), la pasada se DETIENE en
+    // vez de gastar 25 s por clave sobre una cola de cientos (la PC
+    // con «Sin subir 317» detenido). La cola queda intacta, el aviso
+    // dice la causa y se reintenta sola.
+    let pushAbort = false;
+    const fatalPush = (e) => ["local-timeout", "unavailable", "deadline-exceeded"].includes(errCode(e));
     // LOTES DE FIRESTORE (arreglo 4, mge-v19): las filas SIN conflicto
     // detectado (la nube no tiene nada más nuevo: la lectura previa ya
     // lo comprobó) se acumulan y se escriben en lotes de hasta 500
@@ -6341,16 +6644,24 @@
         await withWriteTimeout(thisBatch.commit());
         for (const en of entries) { dirty.delete(en.key); if (DB.pushFails) delete DB.pushFails[en.key]; madeProgress = true; }
       } catch (e) {
-        // El lote no entró (red, cuota o un rechazo dentro del lote):
-        // cada fila se reintenta por la vía individual, que distingue
-        // el motivo clave a clave (arreglo 1 incluido). El fallo del
-        // lote queda anotado con su código real (v29).
         noteSyncDiag({ via: "push-lote", collection: "(lote)", code: errCode(e), message: e?.message ?? "" });
-        for (const en of entries) { if (await pushOneRow(en)) madeProgress = true; }
+        if (fatalPush(e)) {
+          // Conexión trabada o cuota: NO caer a la vía individual
+          // clave a clave (cada una tardaría otros 25 s). La cola
+          // queda como estaba y la pasada se detiene con aviso.
+          pushAbort = true;
+          cloud.lastPushError = "Subida en pausa: " + errText(e) + ". Los cambios siguen guardados en este equipo y se reintentan solos.";
+          return;
+        }
+        // El lote no entró por un rechazo dentro del lote: cada fila
+        // se reintenta por la vía individual, que distingue el motivo
+        // clave a clave (arreglo 1 incluido).
+        for (const en of entries) { if (await pushOneRow(en)) madeProgress = true; if (pushAbort) break; }
       }
     };
     try {
       for (const key of keys) {
+        if (pushAbort) break;
         // La cola vive en la foto guardada (persistDb): cada clave que
         // sale queda fuera TAMBIÉN en el disco (el guardado es con
         // rebote de 120 ms: a lo sumo se repite el trabajo de ese
@@ -6366,13 +6677,13 @@
             const cfgRow = DB.tables.settings.find((r) => r.key === "school_year_config");
             if (cfgRow) {
               const refA = cloud.fs.collection("ajustes").doc("anoEscolar");
-              const snapA = await refA.get().catch(() => null);
+              const snapA = await withWriteTimeout(refA.get(), 15000).catch(() => null);
               const remoteA = snapA?.exists ? (snapA.data().updatedAt ?? 0) : 0;
               if (remoteA > (cfgRow.updatedAt ?? 0) && snapA?.exists) {
                 cfgRow.value = String(snapA.data().value ?? cfgRow.value);
                 scheduleSave();
               } else {
-                await refA.set({ value: cfgRow.value, updatedAt: cfgRow.updatedAt ?? nowMs() }, { merge: true });
+                await withWriteTimeout(refA.set({ value: cfgRow.value, updatedAt: cfgRow.updatedAt ?? nowMs() }, { merge: true }), 15000);
               }
             }
           } catch (e) {
@@ -6381,6 +6692,7 @@
             // Coordinadora SÍ pueden escribir este documento; si las
             // reglas lo niegan, hay que VERLO).
             noteSyncDiag({ via: "push", key, collection: "ajustes", docId: "anoEscolar", code: errCode(e), message: e?.message ?? "" });
+            if (fatalPush(e)) { pushAbort = true; cloud.lastPushError = "Subida en pausa: " + errText(e) + ". Los cambios siguen guardados en este equipo y se reintentan solos."; continue; }
           }
           const values = getSettingsMap();
           delete values["__cloud_updated"];
@@ -6392,7 +6704,7 @@
           delete values["example_mode"];
           delete values["cloud_synced_once"];
           const ref = cloud.fs.collection("ajustes").doc("general");
-          const snap = await ref.get().catch(() => null);
+          const snap = await withWriteTimeout(ref.get(), 15000).catch(() => null);
           const remoteUpdated = snap?.exists ? (snap.data().updatedAt ?? 0) : 0;
           // P22: la marca del documento general es la del cambio local MÁS
           // RECIENTE, no «ahora»: antes era nowMs() siempre, así que un
@@ -6424,6 +6736,7 @@
               // reglas). Ahora cuenta como cualquier escritura: a los
               // 3 rechazos entra en cuarentena con su error real.
               cloud.lastPushError = "Ajustes: " + errText(e);
+              if (fatalPush(e)) pushAbort = true;
               if (notePushFailure(key, { code: errCode(e), message: e?.message ?? "", collection: "ajustes", docId: "general" })) madeProgress = true;
             }
           } else {
@@ -6441,6 +6754,7 @@
             madeProgress = true;
           } catch (e) {
             cloud.lastPushError = "Categorías: " + errText(e);
+            if (fatalPush(e)) pushAbort = true;
             if (notePushFailure(key, { code: errCode(e), message: e?.message ?? "", collection: "categorias", docId: "lista" })) madeProgress = true;
           }
           continue;
@@ -6478,12 +6792,12 @@
             if (docId) {
               const ref = cloud.fs.collection(map.col).doc(docId);
               const writeTomb = async () => {
-                const snap = await ref.get();
+                const snap = await withWriteTimeout(ref.get(), 15000);
                 // mge-v22: el sello «explicit» viaja EN el documento: es
                 // lo único que autoriza a otro equipo a obedecer esta
                 // tumba contra un estudiante/maestra que no sea de
                 // ejemplo (ver la guarda en mergeRemoteDoc).
-                if (snap?.exists) await ref.set({ _deleted: true, updatedAt: tomb.updatedAt, ...(tomb.explicit ? { explicit: true } : {}) }, { merge: true });
+                if (snap?.exists) await withWriteTimeout(ref.set({ _deleted: true, updatedAt: tomb.updatedAt, ...(tomb.explicit ? { explicit: true } : {}) }, { merge: true }), 15000);
               };
               try { await withWriteTimeout(writeTomb()); }
               catch (e) {
@@ -6495,7 +6809,7 @@
                   // entra, la clave SE QUEDA en la cola y el error queda
                   // visible — el registro no resucita en silencio.
                   try {
-                    const snap = await ref.get().catch(() => null);
+                    const snap = await withWriteTimeout(ref.get(), 15000).catch(() => null);
                     if (!snap?.exists || snap.data()?._deleted) { /* ya no está: resuelto */ }
                     else { tomb.updatedAt = nowMs(); await writeTomb(); }
                   } catch (e2) {
@@ -6569,7 +6883,10 @@
           }
           staged.push(en);
           if (batchOps >= 480) await flushBatch();
-        } else if (await pushOneRow(en)) madeProgress = true;
+        } else {
+          if (await pushOneRow(en)) madeProgress = true;
+          if (["local-timeout", "unavailable", "deadline-exceeded"].some((c) => (cloud.lastPushError ?? "").includes(`[${c}]`))) pushAbort = true;
+        }
       }
       await flushBatch();
     } finally {
@@ -6596,7 +6913,7 @@
           cloud.lastPushError = pushBrakeMessage(dirty.size);
         } else {
           const hasNew = [...dirty].some((k) => !keys.includes(k));
-          schedulePush(madeProgress || hasNew ? 400 : 15000);
+          schedulePush(pushAbort ? 15000 : (madeProgress || hasNew ? 400 : 15000));
         }
       }
     }
@@ -6673,7 +6990,7 @@
     linkStaffMemberByName(user.id, args.name);
     // P2: la fundadora recibe su juego de códigos de recuperación UNA sola
     // vez en esta respuesta (en el equipo quedan solo las huellas).
-    const recoveryCodes = await generateRecoverySetLocal(user.id);
+    const recoveryCodes = await generateRecoverySetLocal(user.id, user.username);
     return { pending: false, session: makeSession(user, finalRole), recoveryCodes };
   }
   async function localLogin(args) {
@@ -6736,14 +7053,15 @@
       const salt = newSalt();
       user.salt = salt;
       user.passwordHash = await hashPassword(password, salt);
-      scheduleSave();
+      persistDbNow();
     } catch { /* el respaldo sin conexión es opcional */ }
   }
   // Ingreso de respaldo SIN conexión: solo sirve para una cuenta que ya
   // entró alguna vez en ESTE equipo (tiene huella local guardada).
   async function tryOfflineLogin(args) {
     const username = normUsername(args.username);
-    const user = DB.tables.users.find((u) => u.username === username);
+    const user = fuseLocalUserDuplicates(username)
+      ?? DB.tables.users.find((u) => u.username === username);
     if (!user || !user.passwordHash || !user.salt) return null;
     const hash = await hashPassword(args.password, user.salt);
     if (hash !== user.passwordHash) return null;
@@ -6804,13 +7122,13 @@
       migrada: true,
     };
     try {
-      await cloud.fs.collection("usuarios").doc(uid).set(profile);
+      await writeProfile(uid, profile);
     } catch {
       try { await cred.user.delete(); } catch { /* noop */ }
       throw new Error("No se pudo vincular tu cuenta con la nube. Inténtalo de nuevo.");
     }
     if (founder) {
-      try { await cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }); } catch { /* noop */ }
+      try { await withWriteTimeout(cloud.fs.collection("ajustes").doc("fundacion").set({ uid, createdAt: nowMs() }), 15000); } catch { /* noop */ }
     }
     updateRow("users", localUser.id, { uid });
     const updated = findRow("users", localUser.id) ?? localUser;
@@ -6819,9 +7137,13 @@
       throw new Error("Tu cuenta se vinculó con la nube y quedó pendiente de aprobación: la administradora o la directora deben aprobarla antes de que puedas entrar.");
     }
     clearFailedLogin(username);
-    cloud.sessionUid = uid; cloud.sessionActiva = true;
+    const vMig = await activateCloudSession(updated, args.role ?? roles[0]);
     const session = buildSessionResponse(updated, args);
-    void afterLoginSync(updated, args.role ?? roles[0]);
+    if (!vMig.ok && session.token) {
+      const sessRow = DB.tables.sessions.find((x) => x.token === session.token);
+      if (sessRow) sessRow.cloudless = 1;
+    }
+    if (vMig.ok) void afterLoginSync(updated, args.role ?? roles[0]);
     return session;
   }
 
@@ -6889,17 +7211,22 @@
       // El marcador ajustes/fundacion YA quedó creado por la reclamación
       // de arriba (create si no existe): no se vuelve a escribir aquí.
       linkStaffMemberByName(localUser.id, args.name);
-      cloud.sessionUid = uid; cloud.sessionActiva = true;
+      const vReg = await activateCloudSession(localUser, "Administradora");
       // P2: juego de códigos de la fundadora — huellas en este equipo y en
       // su documento «credenciales» (nunca texto plano); el texto plano se
       // devuelve UNA sola vez en esta respuesta.
-      const recoveryCodes = await generateRecoverySetLocal(localUser.id);
-      await pushRecoveryToDoc(username, localUser.id);
-      // R-1/A-2: los canjes del juego (direccionados por la huella de
-      // cada código) son lo que permite canjearlos en una instalación
-      // limpia, sin leer «credenciales» y sin espejo local previo.
-      await pushRecoveryCanjes(username, localUser, recoveryCodes);
-      void afterLoginSync(localUser, "Administradora");
+      const recoveryCodes = await generateRecoverySetLocal(localUser.id, username);
+      if (vReg.ok) {
+        await pushRecoveryToDoc(username, localUser.id);
+        // R-1/A-2: los canjes del juego (direccionados por la huella de
+        // cada código) son lo que permite canjearlos en una instalación
+        // limpia, sin leer «credenciales» y sin espejo local previo.
+        await pushRecoveryCanjes(username, localUser, recoveryCodes);
+        void afterLoginSync(localUser, "Administradora");
+      } else {
+        DB.recoverySyncPending = username;
+        scheduleSave();
+      }
       return { pending: false, session: makeSession(localUser, "Administradora"), recoveryCodes };
     }
     try { await cloud.auth.signOut(); } catch { /* noop */ }
@@ -6908,6 +7235,17 @@
   async function afterLoginSync(localUser, role) {
     cloud.lastUser = localUser;
     cloud.lastRole = role;
+    // mge-v34: red de seguridad — sin identidad probada para ESTA
+    // cuenta y rol no se baja, no se sube, no se autocura el marcador
+    // ni se anota «sin-confirmar»: todo eso era la ráfaga del
+    // incidente. La causa ya quedó en el Diagnóstico al activar.
+    if (cloud.mode === "cloud") {
+      const au = cloud.auth?.currentUser;
+      if (!cloud.sessionActiva || cloud.verifiedUid !== au?.uid || (localUser?.uid && au?.uid !== localUser.uid)) {
+        const v = await activateCloudSession(localUser, role);
+        if (!v.ok) return;
+      }
+    }
     pushStalled = false; // el freno duro se rearma en cada entrada
     // v28 (D1): las claves en cuarentena se reintentan UNA vez por
     // entrada (si el rechazo era por las reglas y ya se corrigieron,
@@ -7049,7 +7387,7 @@
           for (const map of CLOUD_MAP) {
             if (!["attendance", "monthStatus", "grades", "studentMaterials"].includes(map.table)) continue;
             try {
-              const snap = await cloud.fs.collection(map.col).get();
+              const snap = await withWriteTimeout(cloud.fs.collection(map.col).get(), 20000);
               const m = new Map();
               for (const d of snap.docs) m.set(d.id, d.data());
               childSnaps.set(map.table, m);
@@ -7187,6 +7525,9 @@
           if (orphans > 0) { scheduleSave(); void pushDirty(); }
         }
       } catch { /* la pasada se reintenta en la próxima entrada */ }
+      // mge-v34: revocación de canjes «app» de contraseñas anteriores
+      // (la administradora lista y retira los obsoletos).
+      if (role === "Administradora" && cloud.verifiedUid === cloud.auth?.currentUser?.uid) { try { await cleanupStaleAppCanjes(); } catch { /* la próxima entrada */ } }
       // P22: AUTOCURACIÓN del marcador de fundación. El marcador
       // ajustes/fundacion solo se escribía al crear la fundadora y con el
       // error tragado: si esa escritura falló una vez, la nube quedaba
@@ -7194,10 +7535,11 @@
       // «cuenta fundadora». Si la sesión activa es de la Administradora,
       // el marcador tiene que existir: se crea si falta.
       try {
-        if (parseArr(localUser.roles).includes("Administradora") && localUser.uid) {
+        if (parseArr(localUser.roles).includes("Administradora") && localUser.uid
+          && cloud.verifiedUid === cloud.auth?.currentUser?.uid) {
           const fRef = cloud.fs.collection("ajustes").doc("fundacion");
-          const fSnap = await fRef.get();
-          if (!fSnap.exists) await fRef.set({ uid: localUser.uid, createdAt: nowMs() });
+          const fSnap = await withWriteTimeout(fRef.get(), 15000);
+          if (!fSnap.exists) await withWriteTimeout(fRef.set({ uid: localUser.uid, createdAt: nowMs() }), 15000);
         }
       } catch (e) { noteSyncDiag({ via: "fundacion", collection: "ajustes", docId: "fundacion", code: errCode(e), message: e?.message ?? "" }); }
       // A-2: AUTO-SANACIÓN del juego de códigos en la nube en cada
@@ -7207,8 +7549,14 @@
       // los códigos queda reparado solo, sin que ella haga nada.
       try {
         if (parseArr(localUser.roles).includes("Administradora")
+          && cloud.verifiedUid === cloud.auth?.currentUser?.uid
           && DB.tables.recoveryCodes.some((c) => c.userId === localUser.id)) {
-          const okRec = await pushRecoveryToDoc(localUser.username, localUser.id, true);
+          // mge-v34: si el juego nació solo en este equipo, se confirma
+          // entero (huellas + canjes); si no, la auto-sanación
+          // conservadora de siempre.
+          const okRec = DB.recoverySyncPending === localUser.username
+            ? await syncRecoverySetToCloud(localUser)
+            : await pushRecoveryToDoc(localUser.username, localUser.id, true);
           if (!okRec) noteSyncDiag({ via: "recuperacion", collection: "credenciales", docId: localUser.username, code: "sin-confirmar", message: "El juego de códigos no se confirmó en la nube en esta entrada." });
         }
       } catch (e) { noteSyncDiag({ via: "recuperacion", collection: "credenciales", docId: localUser.username, code: errCode(e), message: e?.message ?? "" }); }
@@ -7239,19 +7587,25 @@
     });
   }
   async function resumeCloudSession(localUser, role) {
-    if (cloud.mode !== "cloud" || cloud.sessionActiva || !cloud.auth || !cloud.fs || !localUser?.uid) {
+    if (cloud.mode !== "cloud" || !cloud.auth || !cloud.fs || !localUser?.uid) {
       cloud.lastResume = { ok: false, reason: "sin-sesion-local-de-nube", code: null, at: nowMs() };
       return false;
     }
+    // mge-v34: ya activa Y probada para esta identidad: nada que hacer.
+    if (cloud.sessionActiva && cloud.verifiedUid === localUser.uid
+      && cloud.auth.currentUser?.uid === localUser.uid) return true;
     if (cloud.resumePromise) return cloud.resumePromise;
     cloud.resumePromise = (async () => {
       // v29: cada salida anota su MOTIVO real en cloud.lastResume —
       // el restablecimiento y el diagnóstico lo dicen tal cual, en
       // vez del genérico «no se pudo conectar» que moría al instante
       // sin explicar nada (auditoría 2026-12-05).
-      const fail = (reason, code = null, e = null) => {
+      const fail = (reason, code = null, e = null, message = null) => {
+        cloud.sessionActiva = false;
+        cloud.verifiedUid = null;
+        cloud.activationCause = { reason, code: code ?? reason, message: message ?? e?.message ?? reason };
         cloud.lastResume = { ok: false, reason, code, at: nowMs() };
-        noteSyncDiag({ via: "resume", collection: "usuarios", docId: localUser.uid ?? "", code: code ?? reason, message: e?.message ?? reason });
+        noteSyncDiag({ via: "resume", collection: "usuarios", docId: localUser.uid ?? "", code: code ?? reason, message: message ?? e?.message ?? reason });
         return false;
       };
       try {
@@ -7261,18 +7615,23 @@
         // cierra y se anota el motivo — la entrada real la repone.
         if (au?.isAnonymous) {
           try { await cloud.auth.signOut(); } catch { /* noop */ }
-          return fail("sesion-anonima-ocupando-auth");
+          return fail("sesion-anonima-ocupando-auth", null, null,
+            "Una firma temporal ocupaba el acceso de este equipo y ya se cerró: vuelve a entrar con tu cuenta para sincronizar.");
         }
-        if (!au) return fail("sin-usuario-en-firebase-auth");
-        if (au.uid !== localUser.uid) return fail("firebase-auth-es-de-otra-cuenta");
+        if (!au) return fail("sin-usuario-en-firebase-auth", null, null,
+          "Este equipo no tiene sesión de Firebase Auth (venció o se cerró): la sincronización está apagada hasta volver a entrar.");
+        if (au.uid !== localUser.uid) return fail("firebase-auth-es-de-otra-cuenta", null, null,
+          "La sesión de Firebase Auth de este equipo es de otra identidad: la sincronización está apagada hasta volver a entrar con tu cuenta.");
         let prof = null;
         try { prof = await fetchProfile(au.uid); } catch (e) { return fail("error-al-leer-la-ficha", errCode(e), e); }
-        if (!prof) return fail("la-cuenta-ya-no-existe-en-la-nube");
+        if (!prof) return fail("la-cuenta-ya-no-existe-en-la-nube", null, null,
+          "Esta identidad ya no tiene ficha en la nube (la cuenta se movió a otra identidad): la sincronización está apagada.");
         const fresh = profileToLocalUser(au.uid, prof.data);
-        if (prof.data.estado !== "activa") return fail("la-ficha-sigue-pendiente-de-aprobacion");
-        cloud.sessionUid = au.uid;
-        cloud.sessionActiva = true;
-        cloud.lastResume = { ok: true, reason: null, code: null, at: nowMs() };
+        if (prof.data.estado !== "activa") return fail("la-ficha-sigue-pendiente-de-aprobacion", null, null,
+          "Tu cuenta sigue pendiente de aprobación en la nube: la sincronización está apagada.");
+        // mge-v34: reanudar exige la sonda de escritura aceptada.
+        const v = await activateCloudSession(fresh, role ?? parseArr(fresh.roles)[0]);
+        if (!v.ok) return false;
         // La sincronización completa corre EN SEGUNDO PLANO (arreglo
         // de arranque mge-v11): la cuenta ya quedó validada arriba.
         void afterLoginSync(fresh, role ?? parseArr(fresh.roles)[0]);
@@ -7293,13 +7652,21 @@
     try {
       cred = await cloud.auth.signInWithEmailAndPassword(emailFor(username), args.password);
     } catch (e) { authErrorCode = e?.code ?? null; }
+    let credProf = null;
     if (cred?.user) {
-      const prof = await fetchProfile(cred.user.uid);
-      if (!prof) {
+      credProf = await fetchProfile(cred.user.uid).catch(() => null);
+      if (!credProf) {
+        // mge-v34: Auth aceptó una identidad cuya ficha ya no existe
+        // (la cuenta se movió a la gemela). No es un «incorrectos» a
+        // secas: se sigue por la gemela/canje/local, que acreditan la
+        // identidad vigente o rechazan la clave anterior en llano.
         try { await cloud.auth.signOut(); } catch { /* noop */ }
-        recordFailedLogin(normUsername(args.username), false);
-        throw new Error("Usuario o contraseña incorrectos.");
+        authErrorCode = "auth/invalid-credential";
+        cred = null;
       }
+    }
+    if (cred?.user) {
+      const prof = credProf;
       // mge-v33 (todas las cuentas): Firebase Auth puede aceptar una
       // contraseña YA OBSOLETA — la de antes de una provisional, cuya
       // identidad vieja quedó atrás al poner la clave nueva en la
@@ -7308,13 +7675,15 @@
       {
         let credDoc = null;
         try {
-          const cs = await cloud.fs.collection("credenciales").doc(username).get();
+          const cs = await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).get(), 15000);
           credDoc = cs.exists ? cs.data() : null;
         } catch { /* sin lectura: manda la ficha */ }
-        if (credDoc?.provHash) {
+        if (credDoc?.provHash || credDoc?.mustChange === true) {
           try { await cloud.auth.signOut(); } catch { /* noop */ }
           recordFailedLogin(username, true);
-          throw new Error("Tu contraseña anterior ya no sirve: la administradora te puso una provisional. Entra con la provisional y crea tu contraseña nueva.");
+          throw new Error(credDoc?.provHash
+            ? "Tu contraseña anterior ya no sirve: la administradora te puso una provisional. Entra con la provisional y crea tu contraseña nueva."
+            : "Esa contraseña ya no es la vigente: se pidió un cambio obligatorio de contraseña. Entra con la contraseña nueva; si eres la administradora y no la recuerdas, canjea un código del papel.");
         }
         if (credDoc && ((credDoc.uid && credDoc.uid !== cred.user.uid)
           || (credDoc.mustChange === false && credDoc.credentialMode === "app" && !credDoc.provHash))) {
@@ -7328,7 +7697,7 @@
           const twinUser = await tryRefoundSignIn(username, args.password, localRow);
           if (twinUser) {
             const sessionT = buildSessionResponse(twinUser, args);
-            if (sessionT.token) void afterLoginSync(twinUser, args.role ?? parseArr(twinUser.roles)[0]);
+            if (sessionT.token && cloud.verifiedUid === twinUser.uid) void afterLoginSync(twinUser, args.role ?? parseArr(twinUser.roles)[0]);
             return sessionT;
           }
           recordFailedLogin(username, true);
@@ -7340,26 +7709,36 @@
         try { await cloud.auth.signOut(); } catch { /* noop */ }
         throw new Error(PENDING_MSG);
       }
-      // La nube manda y ya verificó la contraseña: su huella queda en este
-      // equipo para poder seguir entrando aquí si se cae la conexión.
-      if (DB.authDiag) { DB.authDiag = null; scheduleSave(); }
-      await cacheLocalCredential(localUser, args.password);
-      clearFailedLogin(username);
-      cloud.sessionUid = cred.user.uid; cloud.sessionActiva = true;
       const roles = [...new Set(parseArr(localUser.roles))];
       if (roles.length === 0) throw new Error("Tu cuenta no tiene rol asignado. Habla con la administradora.");
+      if (args.role && !roles.includes(args.role)) {
+        throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
+      }
+      const role = args.role ?? roles[0];
+      // mge-v34: «activa» solo con la sonda aceptada. Si la identidad
+      // ya no es la vigente (marcador en otra, ficha sin el rol, la
+      // nube rechaza la escritura), la sesión entra SOLO local con la
+      // causa en el Diagnóstico — jamás la falsa activa.
+      const vAuth = await activateCloudSession(localUser, role);
+      if (vAuth.ok) {
+        if (DB.authDiag) { DB.authDiag = null; scheduleSave(); }
+        await cacheLocalCredential(localUser, args.password);
+      }
+      clearFailedLogin(username);
       if (roles.length > 1 && !args.role) {
         return {
           token: null, needsRoleChoice: true, roles,
           user: { id: localUser.id, name: localUser.name, username: localUser.username, roles, activeRole: null, mustChangePassword: localUser.mustChangePassword === 1 },
         };
       }
-      if (args.role && !roles.includes(args.role)) {
-        throw new Error("Ese rol no está asignado a tu cuenta. Habla con la administradora.");
-      }
-      const role = args.role ?? roles[0];
       const session = makeSession(localUser, role);
-      void afterLoginSync(localUser, role);
+      if (!vAuth.ok) {
+        const sessRow = DB.tables.sessions.find((x) => x.token === session.token);
+        if (sessRow) sessRow.cloudless = 1;
+        scheduleSave();
+      } else {
+        void afterLoginSync(localUser, role);
+      }
       return session;
     }
     // mge-v33: si la cuenta existe en este equipo y Auth rechazó
@@ -7377,7 +7756,7 @@
         const refoundedUser = await tryRefoundSignIn(username, args.password, localAdmin);
         if (refoundedUser) {
           const sessionR = buildSessionResponse(refoundedUser, args);
-          if (sessionR.token) void afterLoginSync(refoundedUser, args.role ?? parseArr(refoundedUser.roles)[0]);
+          if (sessionR.token && cloud.verifiedUid === refoundedUser.uid) void afterLoginSync(refoundedUser, args.role ?? parseArr(refoundedUser.roles)[0]);
           return sessionR;
         }
       }
@@ -7411,21 +7790,73 @@
         try { await cloud.auth.signInAnonymously(); createdAnonForCanje = !!cloud.auth.currentUser?.isAnonymous; } catch { /* noop */ }
       }
       if (cloud.auth.currentUser) {
-        const tryCanje = async (kind, burn) => {
+        const tryCanje = async (kind) => {
           const ref = cloud.fs.collection("canjes").doc(await canjeIdFor(kind, username, args.password));
-          const snap = await ref.get();
+          const snap = await withWriteTimeout(ref.get(), 15000);
           if (!snap.exists) return null;
           const c = snap.data();
           if (c.username !== username || c.kind !== kind) return null;
-          if (burn && c.usedAt) return null;
-          if (burn) {
-            try { await ref.update({ usedAt: nowMs() }); } catch { return null; }
-          }
-          return { data: c, id: ref.id };
+          if (kind === "prov" && c.usedAt) return null;
+          return { data: c, id: ref.id, ref };
         };
-        let canje = await tryCanje("prov", true);
+        let canje = await tryCanje("prov");
         let canjeKind = canje ? "prov" : null;
-        if (!canje) { canje = await tryCanje("app", false); canjeKind = canje ? "app" : null; }
+        if (!canje) { canje = await tryCanje("app"); canjeKind = canje ? "app" : null; }
+        // mge-v34: vigencia del canje ANTES de quemar/entrar. La clave
+        // anterior de una cuenta rescatada seguía entrando por su
+        // canje «app» viejo en el equipo ya usado (PC, 2026-12-10):
+        // si la fila local ya rotó (otro uid y otra huella), o la
+        // ficha de ese uid ya no existe/no es la vigente, ese canje
+        // es de la contraseña anterior y se rechaza en llano. El
+        // equipo divergido cuya fila local AÚN es esa identidad con
+        // esa huella sigue entrando solo local (NO activa), como v33.
+        if (canje) {
+          const localRow0 = fuseLocalUserDuplicates(username)
+            ?? DB.tables.users.find((u) => u.username === username) ?? null;
+          const hashMatches = !!(localRow0?.passwordHash && localRow0?.salt
+            && (await hashPassword(args.password, localRow0.salt)) === localRow0.passwordHash);
+          const sameUid = !!(localRow0?.uid && canje.data.uid && localRow0.uid === canje.data.uid);
+          let rejectMsg = null;
+          if (canjeKind === "app" && localRow0?.mustChangePassword === 1
+            && !hashMatches && (canje.data.updatedAt ?? canje.data.createdAt ?? 0) < (localRow0.updatedAt ?? 0) - 1000) {
+            // Canje anterior al cambio obligatorio pedido: es la clave
+            // vieja. El canje de la clave puesta DESPUÉS (aunque la
+            // foto local aún diga mustChange) sí es la vigente.
+            rejectMsg = "Esa contraseña ya no es la vigente: se pidió un cambio obligatorio de contraseña. Entra con la contraseña nueva o con la provisional que te dio la administradora.";
+          } else if (canjeKind === "app" && localRow0 && !sameUid && !hashMatches) {
+            rejectMsg = "Esa contraseña ya no es la vigente: cambió en este equipo o en otro. Entra con tu contraseña nueva; si no la recuerdas, pide a la administradora una provisional.";
+          } else if (!(canjeKind === "app" && sameUid && hashMatches)) {
+            // La ficha solo la leen la propia cuenta y gestión: con la
+            // firma temporal un permission-denied NO prueba que la
+            // ficha no exista (provisional legítima, v33-6). Solo un
+            // «no existe» legible o una ficha contraria rechazan.
+            let profC = null;
+            let profUnknown = false;
+            if (canje.data.uid) {
+              try { profC = await fetchProfile(canje.data.uid); }
+              catch (e) { profUnknown = errCode(e) === "permission-denied"; }
+            }
+            if (!profUnknown && (!profC || profC.data.estado !== "activa" || profC.data.username !== username)) {
+              rejectMsg = canjeKind === "prov"
+                ? "Esa provisional ya no es la vigente. Pide a la administradora una provisional nueva."
+                : "Esa contraseña ya no es la vigente: la cuenta se movió a otra identidad. Entra con tu contraseña nueva; si no la recuerdas, pide a la administradora una provisional.";
+            } else if (canjeKind === "app" && parseArr(localRow0?.roles ?? canje.data.roles).includes("Administradora")) {
+              const marker = await founderMarkerUid();
+              if (marker && canje.data.uid && marker !== canje.data.uid && !sameUid) {
+                rejectMsg = "Esa contraseña ya no es la vigente: la fundación de la nube vive en otra identidad. Entra con tu contraseña nueva; si no la recuerdas, canjea un código del papel.";
+              }
+            }
+          }
+          if (rejectMsg) {
+            const err = new Error(rejectMsg);
+            err.canjeReject = true;
+            throw err;
+          }
+          if (canjeKind === "prov") {
+            try { await withWriteTimeout(canje.ref.update({ usedAt: nowMs() }), 15000); }
+            catch { canje = null; canjeKind = null; }
+          }
+        }
         if (canje) {
           let localUser = DB.tables.users.find((u) => u.username === username) ?? null;
           if (!localUser && canje.data.uid) {
@@ -7489,9 +7920,12 @@
               const refoundedUser = await tryRefoundSignIn(username, args.password, localUser, canje.data.authEmail ?? null);
               if (refoundedUser) {
                 const sessionR = makeSession(refoundedUser, role);
-                void afterLoginSync(refoundedUser, role);
+                if (cloud.verifiedUid === refoundedUser.uid) void afterLoginSync(refoundedUser, role);
                 return sessionR;
               }
+              // La clave acreditada por el canje es la vigente: su
+              // huella local se actualiza y la anterior muere aquí.
+              await cacheLocalCredential(localUser, args.password);
             }
             const session = makeSession({ ...localUser, mustChangePassword: canjeKind === "prov" ? 1 : localUser.mustChangePassword }, role);
             const sessRow = DB.tables.sessions.find((s) => s.token === session.token);
@@ -7506,7 +7940,14 @@
           }
         }
       }
-    } catch { /* se cae a la migración o al error genérico */ }
+    } catch (e) {
+      if (e?.canjeReject) {
+        await evictParkedAnonymous();
+        recordFailedLogin(username, true);
+        throw e;
+      }
+      /* se cae a la migración o al error genérico */
+    }
     // v30 (MANDATO 3): se desaloja la anónima creada para el canje Y
     // también una que ya viniera estacionada de un intento anterior —
     // la v29 solo cerraba la que ella misma había creado.
@@ -7518,6 +7959,7 @@
     // nube (tiene uid) y la huella local coincide, entra «sin nube» por
     // la misma vía que la entrada sin conexión. Las cuentas solo-locales
     // NO pasan por aquí: siguen su camino de migración de abajo.
+    fuseLocalUserDuplicates(username);
     const cloudAcct = DB.tables.users.find((u) => u.username === username && u.uid) ?? null;
     if (cloudAcct && cloudAcct.passwordHash && cloudAcct.salt
       && (await hashPassword(args.password, cloudAcct.salt)) === cloudAcct.passwordHash) {
@@ -7527,7 +7969,7 @@
       const refoundedUser = await tryRefoundSignIn(username, args.password, cloudAcct);
       if (refoundedUser) {
         const sessionR = buildSessionResponse(refoundedUser, args);
-        if (sessionR.token) void afterLoginSync(refoundedUser, args.role ?? parseArr(refoundedUser.roles)[0]);
+        if (sessionR.token && cloud.verifiedUid === refoundedUser.uid) void afterLoginSync(refoundedUser, args.role ?? parseArr(refoundedUser.roles)[0]);
         return sessionR;
       }
       // mge-v33 (todas las cuentas): si la nube RECHAZÓ esta
@@ -7537,6 +7979,26 @@
       // qué contraseña usar. Sin conexión (error de red) la entrada
       // local de siempre sigue viva más abajo.
       if (authErrorCode === "auth/wrong-password" || authErrorCode === "auth/invalid-credential") {
+        // Excepción fundadora divergida (v33): su fila local aún es la
+        // identidad vieja y la huella coincide — entra SOLO local
+        // (NO activa, con la causa en el Diagnóstico) para poder ver
+        // el procedimiento de rescate. Tras el rescate la fila rota
+        // y esta misma clave ya no entra (mge-v34).
+        if (parseArr(cloudAcct.roles).includes("Administradora")) {
+          const marker = await founderMarkerUid();
+          if (marker && marker !== cloudAcct.uid) {
+            const offline = await tryOfflineLogin(args);
+            if (offline) {
+              DB.authDiag = { diverged: true, at: nowMs(), code: authErrorCode };
+              cloud.activationCause = {
+                reason: "marcador-en-otra-identidad", code: "marcador-en-otra-identidad",
+                message: "Este equipo quedó divergido: la fundación de la nube vive en otra identidad (otro equipo ya se re-fundó). La sincronización está apagada hasta reconectar con el procedimiento de rescate.",
+              };
+              scheduleSave();
+              return offline;
+            }
+          }
+        }
         recordFailedLogin(username, true);
         throw new Error("Esa contraseña ya no es la vigente de tu nube (cambió en otro equipo). Entra con tu contraseña nueva; si no la recuerdas, pide a la administradora una provisional.");
       }
@@ -7565,6 +8027,7 @@
     // ¿Cuenta que SOLO existe en este equipo? Si la contraseña coincide con
     // su huella local, se ofrece la migración: se vincula a la nube con su
     // mismo usuario, rol y estado, en vez de un «incorrectos» sin salida.
+    fuseLocalUserDuplicates(username);
     const localOnly = DB.tables.users.find(
       (u) => u.username === username && !u.uid && u.passwordHash && u.salt,
     ) ?? null;
@@ -7635,7 +8098,13 @@
       // canje «app» guardó (tras una rotación en sesión activa la
       // gemela conserva el correo derivado de la clave ANTERIOR) y
       // después el correo derivado de esta contraseña.
-      const emails = [...new Set([authEmailHint, await refoundEmailFor(username, password)].filter(Boolean))];
+      const emails = [...new Set([
+        authEmailHint,
+        await refoundEmailFor(username, password, 0),
+        await refoundEmailFor(username, password, 1),
+        await refoundEmailFor(username, password, 2),
+        await refoundEmailFor(username, password, 3),
+      ].filter(Boolean))];
       let cred = null;
       let prof = null;
       for (const email of emails) {
@@ -7648,16 +8117,24 @@
         cred = null; prof = null;
       }
       if (!cred?.user || !prof) return null;
-      // El espejo local se busca por USUARIO (su fila puede traer el
-      // uid viejo): se le adopta el uid nuevo ANTES de fusionar la
-      // ficha, para no duplicar la cuenta en este equipo.
-      const row = DB.tables.users.find((u) => u.username === username) ?? localUser;
-      if (row && row.uid !== cred.user.uid) { row.uid = cred.user.uid; scheduleSave(); }
+      // mge-v34: firmar en la gemela no basta — la identidad debe
+      // pasar la sonda (ficha vigente, marcador si es la fundadora,
+      // escritura aceptada). Una gemela vieja con ficha activa ya no
+      // resucita la clave anterior ni finge «activa».
+      const row = fuseLocalUserDuplicates(username)
+        ?? DB.tables.users.find((u) => u.username === username) ?? localUser;
+      const v = await activateCloudSession(
+        { ...(row ?? {}), username, uid: cred.user.uid, roles: row?.roles ?? JSON.stringify(prof.data.roles ?? []) },
+        parseArr(row?.roles ?? JSON.stringify(prof.data.roles ?? []))[0]);
+      if (!v.ok) {
+        try { await cloud.auth.signOut(); } catch { /* noop */ }
+        return null;
+      }
+      if (row && row.uid !== cred.user.uid) { row.uid = cred.user.uid; persistDbNow(); }
       const fresh = profileToLocalUser(cred.user.uid, prof.data);
       if (DB.authDiag) { DB.authDiag = null; scheduleSave(); }
       await cacheLocalCredential(fresh, password);
       clearFailedLogin(username);
-      cloud.sessionUid = cred.user.uid; cloud.sessionActiva = true;
       return fresh;
     } catch { return null; }
   }
@@ -7666,6 +8143,14 @@
     const username = localUser.username;
     const oldUid = localUser.uid ?? null;
     const fail = (step, code, message) => {
+      // mge-v34: la causa del puente que no cruzó queda guardada en
+      // este equipo: el Diagnóstico y el «Sin subir» la dicen en
+      // llano hasta que la reconexión la resuelva.
+      DB.bridgeDiag = { username, step, code: code ?? step, message, at: nowMs() };
+      cloud.sessionActiva = false;
+      cloud.verifiedUid = null;
+      cloud.activationCause = { reason: step, code: code ?? step, message };
+      scheduleSave();
       noteSyncDiag({ via: "refundacion", collection: "ajustes", docId: "fundacion", code: code ?? step, message });
       return { ok: false, step, code: code ?? null, message };
     };
@@ -7678,7 +8163,7 @@
     // fundadora mueve además el marcador de fundación.
     const isAdmin = parseArr(localUser.roles).includes("Administradora");
     const fundRef = cloud.fs.collection("ajustes").doc("fundacion");
-    const emailF = await refoundEmailFor(username, newPassword);
+    let emailF = await refoundEmailFor(username, newPassword, 0);
     let newUid = null;
     // mge-v33 (sin gemelas huérfanas): el marcador se lee ANTES de
     // crear la cuenta gemela. Si ya vive en otra identidad (equipo
@@ -7689,30 +8174,60 @@
     // ella y se completa el puente).
     const markerBefore = isAdmin ? await founderMarkerUid() : null;
     if (markerBefore && markerBefore !== oldUid) {
-      try {
-        const cred = await cloud.auth.signInWithEmailAndPassword(emailF, newPassword);
-        if (cred?.user?.uid === markerBefore) newUid = cred.user.uid;
-        else { try { await cloud.auth.signOut(); } catch { /* noop */ } }
-      } catch { /* la gemela de esta clave no existe: nada que completar */ }
+      // Excepción de puente cortado: el marcador ya se movió a la
+      // gemela de ESTE intento (constancia local) o a una variante
+      // de la gemela de esta contraseña: se firma en ella y se
+      // completa el puente en vez de declararse divergido.
+      const pending = DB.founderBridgePending;
+      for (let variant = 0; variant < 4 && !newUid; variant++) {
+        const emailV = await refoundEmailFor(username, newPassword, variant);
+        try {
+          const cred = await cloud.auth.signInWithEmailAndPassword(emailV, newPassword);
+          if (cred?.user?.uid === markerBefore
+            || (pending && pending.username === username && pending.oldUid === oldUid
+              && pending.newUid === markerBefore && cred?.user?.uid === markerBefore)) {
+            newUid = cred.user.uid;
+            emailF = emailV;
+          } else { try { await cloud.auth.signOut(); } catch { /* noop */ } }
+        } catch { /* esa variante no existe o no acepta la clave */ }
+      }
       if (!newUid) return fail("marcador-ajeno", null, DIVERGED_GUIDANCE);
     }
     // 1) La cuenta GEMELO de Firebase Auth: nace con la contraseña
     //    nueva; si un intento anterior la dejó creada a mitad, se
     //    entra en ella con la MISMA contraseña nueva y se continúa.
-    if (!newUid) try {
-      const cred = await cloud.auth.createUserWithEmailAndPassword(emailF, newPassword);
-      newUid = cred.user.uid;
-    } catch (e) {
-      if (e?.code === "auth/email-already-in-use") {
+    if (!newUid) {
+      // mge-v34: variantes acotadas de la gemela. Si la derivada de
+      // siempre ya existe con OTRA contraseña de Auth (nació con una
+      // clave y rotó en sesión activa: la firma [cuenta-gemela] del
+      // teléfono), se crea la siguiente variante fresca en vez de
+      // morir para siempre con esa contraseña.
+      let lastErr = null;
+      for (let variant = 0; variant < 4 && !newUid; variant++) {
+        const emailV = await refoundEmailFor(username, newPassword, variant);
         try {
-          const cred = await cloud.auth.signInWithEmailAndPassword(emailF, newPassword);
+          const cred = await cloud.auth.createUserWithEmailAndPassword(emailV, newPassword);
           newUid = cred.user.uid;
-        } catch (e2) {
-          try { await cloud.auth.signOut(); } catch { /* noop */ }
-          return fail("cuenta-gemela", errCode(e2), "La cuenta nueva de la nube ya existía pero no aceptó la contraseña: inténtalo de nuevo.");
+          emailF = emailV;
+        } catch (e) {
+          if (e?.code === "auth/email-already-in-use") {
+            try {
+              const cred = await cloud.auth.signInWithEmailAndPassword(emailV, newPassword);
+              newUid = cred.user.uid;
+              emailF = emailV;
+            } catch (e2) {
+              lastErr = e2;
+              try { await cloud.auth.signOut(); } catch { /* noop */ }
+              // envenenada: a la siguiente variante
+            }
+          } else {
+            return fail("cuenta-gemela", errCode(e), "No se pudo crear la cuenta nueva de la nube: " + errText(e));
+          }
         }
-      } else {
-        return fail("cuenta-gemela", errCode(e), "No se pudo crear la cuenta nueva de la nube: " + errText(e));
+      }
+      if (!newUid) {
+        return fail("cuenta-gemela", errCode(lastErr),
+          "La cuenta nueva de la nube ya existía pero no aceptó la contraseña: inténtalo de nuevo con el procedimiento de rescate (un solo equipo, un código del papel).");
       }
     }
     if (!newUid || newUid === oldUid) {
@@ -7722,7 +8237,7 @@
     try {
       // 2) El marcador de fundación (solo fundadora), ya firmado
       //    como la gemela.
-      const fSnap = isAdmin ? await fundRef.get() : null;
+      const fSnap = isAdmin ? await withWriteTimeout(fundRef.get(), 15000) : null;
       const markerUid = fSnap?.exists ? (fSnap.data().uid ?? null) : null;
       if (isAdmin && fSnap?.exists && markerUid !== oldUid && markerUid !== newUid) {
         try { await cloud.auth.signOut(); } catch { /* noop */ }
@@ -7733,32 +8248,34 @@
       //    lo creó, se verifica y se reutiliza (crearlo dos veces lo
       //    niegan las reglas de canjes: su update solo admite usedAt).
       const canjeId = await canjeIdFor("app", username, newPassword);
-      let canjeListo = false;
-      try {
-        const prev = await cloud.fs.collection("canjes").doc(canjeId).get();
-        if (prev.exists) {
-          const c = prev.data();
-          canjeListo = c.username === username && c.kind === "app" && c.uid === oldUid;
-        }
-      } catch { /* sin lectura: se intenta crear */ }
-      if (!canjeListo) await createCanje("app", username, localUser, newPassword, emailF);
+      // createCanje reutiliza el idéntico y REPARA el obsoleto atado
+      // a otra identidad (mge-v34): la prueba queda siempre atada a
+      // la cuenta vieja, como exigen las reglas del puente.
+      await createCanje("app", username, localUser, newPassword, emailF);
       // 4) Constancia del puente y, si es la fundadora, mover el
       //    marcador al uid nuevo (o crearlo si nunca quedó). Para las
       //    demás cuentas la constancia es a mejor esfuerzo con las
       //    reglas vigentes (la propuesta v33 la abre con la misma
       //    prueba del canje); el puente no depende de ella.
+      if (isAdmin) {
+        // Constancia local del puente en curso: si se corta tras
+        // mover el marcador, el próximo canje local reconoce que el
+        // marcador ya es de este intento y no se marca solo-local.
+        DB.founderBridgePending = { username, oldUid, newUid, at: nowMs() };
+        scheduleSave();
+      }
       if (isAdmin && !fSnap?.exists) {
-        await fundRef.create({ uid: newUid, createdAt: nowMs() });
+        await withWriteTimeout(fundRef.create({ uid: newUid, createdAt: nowMs() }), 15000);
       } else if (isAdmin && markerUid !== newUid) {
-        await cloud.fs.collection("refound").doc(oldUid).set({
+        await withWriteTimeout(cloud.fs.collection("refound").doc(oldUid).set({
           newUid, username, canjeId, createdAt: nowMs(), updatedAt: nowMs(),
-        });
-        await fundRef.update({ uid: newUid });
+        }), 15000);
+        await withWriteTimeout(fundRef.update({ uid: newUid }), 15000);
       } else if (!isAdmin) {
         try {
-          await cloud.fs.collection("refound").doc(oldUid).set({
+          await withWriteTimeout(cloud.fs.collection("refound").doc(oldUid).set({
             newUid, username, canjeId, createdAt: nowMs(), updatedAt: nowMs(),
-          });
+          }), 15000);
         } catch { /* reglas vigentes: la constancia llega con la propuesta v33 */ }
       }
       // 5) La ficha bajo el uid nuevo. Fundadora: la rama fundadora
@@ -7768,9 +8285,21 @@
       //    a la prueba del canje). Si un intento anterior ya la creó,
       //    se reutiliza.
       const existingTwin = await fetchProfile(newUid).catch(() => null);
-      if (!existingTwin || existingTwin.data.username !== username) {
+      if (existingTwin && existingTwin.data.username === username
+        && (existingTwin.data.estado !== "activa"
+          || (isAdmin && !(existingTwin.data.roles ?? []).includes("Administradora")))) {
+        // Ficha gemela dañada de un intento anterior: se repara a
+        // activa con su rol antes de declarar la sesión (la sonda de
+        // activación lo comprueba después; si las reglas lo niegan,
+        // la propuesta v34 abre esta reparación).
+        await writeProfile(newUid, {
+          estado: "activa",
+          roles: isAdmin ? ["Administradora"] : parseArr(localUser.roles),
+          mustChangePassword: false, updatedAt: nowMs(),
+        });
+      } else if (!existingTwin || existingTwin.data.username !== username) {
         const teacherRec = teacherRecordForUser(localUser.id);
-        await cloud.fs.collection("usuarios").doc(newUid).set({
+        await withWriteTimeout(cloud.fs.collection("usuarios").doc(newUid).set({
           nombre: localUser.name, username,
           estado: "activa",
           roles: isAdmin ? ["Administradora"] : parseArr(localUser.roles),
@@ -7782,7 +8311,7 @@
           createdAt: localUser.createdAt ?? nowMs(), updatedAt: nowMs(),
           refundada: true, previousUid: oldUid,
           ...(isAdmin ? {} : { migrada: true }),
-        });
+        }), 15000);
       } else if (existingTwin.data.mustChangePassword) {
         try { await writeProfile(newUid, { mustChangePassword: false, updatedAt: nowMs() }); } catch { /* noop */ }
       }
@@ -7793,7 +8322,7 @@
       try { await cloud.auth.signOut(); } catch { /* noop */ }
       const code = errCode(e);
       if (code === "permission-denied") {
-        return fail("reglas", code, "La nube rechazó el puente de re-fundación: faltan las reglas nuevas de la v30 pegadas en la consola de Firebase (archivo «firestore-rules-v30-propuesta.txt»). Tu equipo sigue como estaba, sin perder nada.");
+        return fail("reglas", code, "La nube rechazó el puente de re-fundación por sus reglas de seguridad. Tu equipo sigue como estaba, sin perder nada; el Diagnóstico guarda la causa y el procedimiento de rescate sigue siendo el mismo (un solo equipo, un código del papel).");
       }
       return fail("puente", code, "El puente de re-fundación se cortó a mitad: " + errText(e) + ". Tu equipo sigue como estaba; inténtalo de nuevo.");
     }
@@ -7802,8 +8331,18 @@
     const hash = await hashPassword(newPassword, salt);
     updateRow("users", localUser.id, { uid: newUid, passwordHash: hash, salt, mustChangePassword: 0 });
     if (DB.authDiag) { DB.authDiag = null; }
-    const fresh = findRow("users", localUser.id) ?? localUser;
-    cloud.sessionUid = newUid; cloud.sessionActiva = true;
+    let fresh = findRow("users", localUser.id) ?? localUser;
+    fresh = fuseLocalUserDuplicates(username, fresh.id) ?? fresh;
+    persistDbNow();
+    // mge-v34: el canje «app» rota a la identidad nueva (con el
+    // correo gemelo real usado) y la sesión solo se dice activa con
+    // la sonda aceptada.
+    try {
+      await createCanje("app", username, fresh, newPassword, emailF);
+    } catch { /* la limpieza de la administradora lo repone al sincronizar */ }
+    const vBridge = await activateCloudSession(fresh, parseArr(fresh.roles)[0]);
+    if (!vBridge.ok) return fail("activacion", vBridge.code, vBridge.message);
+    if (DB.founderBridgePending?.username === username) delete DB.founderBridgePending;
     // Si la fundadora tenía DOS roles, la ficha nació solo con
     // Administradora (es lo que la rama fundadora acepta): ya con su
     // sesión real, la propia administradora se repone el juego
@@ -7817,29 +8356,32 @@
     // documento «credenciales» (la auto-sanación de cada entrada lo
     // reintenta si esto falla).
     if (isAdmin) {
-      try { await pushRecoveryToDoc(username, fresh.id, true); } catch { /* la entrada lo reintenta */ }
+      try {
+        if (DB.recoverySyncPending === username) await syncRecoverySetToCloud(fresh);
+        else await pushRecoveryToDoc(username, fresh.id, true);
+      } catch { /* la entrada lo reintenta */ }
     }
     // «credenciales» apunta a la identidad nueva (a mejor esfuerzo:
     // con las reglas vigentes la rama de limpieza anula la
     // provisional; el cambio de uid lo abre la propuesta v33 — y la
     // guarda de entrada obsoleta cubre el hueco mientras tanto).
     try {
-      await cloud.fs.collection("credenciales").doc(username).set({
+      await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).set({
         provHash: null, provSalt: null, mustChange: false,
         credentialMode: "app", updatedAt: nowMs(),
-      }, { merge: true });
+      }, { merge: true }), 15000);
     } catch { /* noop */ }
     try {
-      await cloud.fs.collection("credenciales").doc(username).set(
+      await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).set(
         { uid: newUid, updatedAt: nowMs() }, { merge: true },
-      );
+      ), 15000);
     } catch { /* propuesta v33 */ }
     // La ficha VIEJA queda huérfana: se retira para que no quede una
     // segunda ficha (fundadora y propuesta v33 lo permiten en el
     // acto; si las reglas vigentes lo niegan a esta cuenta, la
     // administradora la retira al sincronizar — ver pullAll).
     if (oldUid && oldUid !== newUid) {
-      try { await cloud.fs.collection("usuarios").doc(oldUid).delete(); } catch { /* la retira la administradora al pasar */ }
+      try { await withWriteTimeout(cloud.fs.collection("usuarios").doc(oldUid).delete(), 10000); } catch { /* la retira la administradora al pasar */ }
     }
     writeHistory([{
       studentName: fresh.name, action: "Re-fundó su acceso a la nube (cuenta gemela verificada con su contraseña)",
@@ -7955,7 +8497,7 @@
       if (await founderElsewhere(info.user)) {
         throw new Error("Este equipo no está sincronizado con tu nube: los códigos que generes aquí quedarían SOLO en este equipo y NO reemplazarían los de tu nube (tu juego del papel sigue intacto). Genera el juego en el equipo que sí sincroniza, o sal y entra aquí con la contraseña de tu nube.");
       }
-      const codes = await generateRecoverySetLocal(info.user.id);
+      const codes = await generateRecoverySetLocal(info.user.id, info.user.username);
       // A-2: el juego se empuja a la nube de DOS formas — el arreglo de
       // huellas en «credenciales» (lo lee solo la administradora) y los
       // CANJES direccionados por huella (lo que hace canjeable el juego
@@ -7966,7 +8508,15 @@
         const okDoc = await pushRecoveryToDoc(info.user.username, info.user.id);
         const okCanjes = await pushRecoveryCanjes(info.user.username, info.user, codes);
         if (!okDoc || !okCanjes) {
-          cloudWarning = "Estos códigos quedaron guardados SOLO en este equipo (la nube no los aceptó en este momento). Guárdalos en papel: canjear uno aquí mismo sigue funcionando. Cuando la sesión de nube esté activa, genera otro juego para tenerlo completo en la nube.";
+          // mge-v34: el juego local queda marcado para confirmarse en
+          // la nube en cuanto la sesión sea real (p. ej. tras canjear
+          // uno aquí mismo y cruzar el puente).
+          DB.recoverySyncPending = info.user.username;
+          scheduleSave();
+          cloudWarning = "Estos códigos quedaron guardados SOLO en este equipo (la nube no los aceptó en este momento). Guárdalos en papel: canjear uno aquí mismo sigue funcionando y, al reconectar, este juego se confirma en la nube.";
+        } else if (DB.recoverySyncPending === info.user.username) {
+          delete DB.recoverySyncPending;
+          scheduleSave();
         }
       }
       return { codes, cloudWarning };
@@ -7986,7 +8536,8 @@
       const username = normUsername(args.username);
       assertNotLocked(username);
       const normalized = normalizeRecoveryCode(args.code);
-      let user = DB.tables.users.find((u) => u.username === username) ?? null;
+      let user = fuseLocalUserDuplicates(username)
+        ?? DB.tables.users.find((u) => u.username === username) ?? null;
       const isLocalAdmin = !!user && user.status === "activa" && parseArr(user.roles).includes("Administradora");
       // 1) El juego guardado en ESTE equipo (si el espejo local es la
       // cuenta Administradora).
@@ -8017,15 +8568,15 @@
           // hueco (parte del E3 en vivo).
           await withSignedSlot(async () => {
             if (!cloud.auth.currentUser) { cloudUnreachable = true; return; }
-            const f = await cloud.fs.collection("ajustes").doc("fundacion").get();
+            const f = await withWriteTimeout(cloud.fs.collection("ajustes").doc("fundacion").get(), 15000);
             markerUid = f.exists ? (f.data().uid ?? null) : null;
             const ref = cloud.fs.collection("canjes").doc(await canjeIdFor("rec", username, normalized));
-            const snap = await ref.get();
+            const snap = await withWriteTimeout(ref.get(), 15000);
             if (snap.exists) {
               const c = snap.data();
               if (c.username === username && c.kind === "rec" && !c.usedAt && c.uid) {
                 if (markerUid && markerUid === c.uid) {
-                  await ref.update({ usedAt: nowMs() });
+                  await withWriteTimeout(ref.update({ usedAt: nowMs() }), 15000);
                   canjeBurned = true;
                   if (!user) {
                     user = insertRow("users", {
@@ -8073,8 +8624,23 @@
       // cambio obligatorio que sigue es solo de este equipo. No se
       // toca la nube (ni «credenciales» ni la ficha) y la pantalla
       // lo avisa con esta bandera.
+      // mge-v34: si el marcador ya es la gemela de un puente cortado
+      // de ESTE equipo, la fila local adopta ese uid y el cambio
+      // cruza el puente (no es un equipo divergido ajeno).
+      const bridgePending = DB.founderBridgePending;
+      if (markerUid && bridgePending && bridgePending.username === username
+        && bridgePending.newUid === markerUid && (user.uid ?? null) === bridgePending.oldUid) {
+        updateRow("users", user.id, { uid: markerUid });
+        user = findRow("users", user.id) ?? { ...user, uid: markerUid };
+      }
       const changeLocalOnly = cloud.mode === "cloud" && !canjeBurned
         && markerUid !== undefined && markerUid !== null && markerUid !== (user.uid ?? null);
+      if (localMatch && !changeLocalOnly && cloud.mode === "cloud") {
+        // El juego canjeado nació solo en este equipo: se confirma en
+        // la nube tras cruzar el puente (huellas + canjes restantes).
+        DB.recoverySyncPending = username;
+        scheduleSave();
+      }
       // Éxito: el código queda ANULADO donde viva (huella local y/o
       // canje quemado; el arreglo de «credenciales» se sincroniza si la
       // sesión lo permite).
@@ -8086,9 +8652,9 @@
           await withSignedSlot(async () => {
             try {
               const rows = recoverySetForDoc(user.id);
-              await cloud.fs.collection("credenciales").doc(username).set(
+              await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).set(
                 { recovery: rows, updatedAt: nowMs() }, { merge: true },
-              );
+              ), 15000);
             } catch { /* el canje local ya quedó hecho */ }
           });
         }
@@ -8109,9 +8675,9 @@
       if (!changeLocalOnly && cloud.mode === "cloud" && cloud.fs) {
         await withSignedSlot(async () => {
           try {
-            await cloud.fs.collection("credenciales").doc(username).set({
+            await withWriteTimeout(cloud.fs.collection("credenciales").doc(username).set({
               hash: null, salt: null, provHash: null, provSalt: null, mustChange: true, updatedAt: nowMs(),
-            }, { merge: true });
+            }, { merge: true }), 15000);
           } catch { /* noop */ }
           if (user.uid) { try { await writeProfile(user.uid, { mustChangePassword: true, updatedAt: nowMs() }); } catch { /* noop */ } }
         });
@@ -8135,7 +8701,8 @@
       // P22: sesión restaurada (la app se reabrió con la sesión de 30
       // días): se REANUDA la nube en esta carga. Sin esto el equipo no
       // escuchaba ni subía nada hasta un login completo.
-      if (cloud.mode === "cloud" && !cloud.sessionActiva && !info.sess.cloudless && info.user.uid) {
+      if (cloud.mode === "cloud" && !info.sess.cloudless && info.user.uid
+        && (!cloud.sessionActiva || cloud.verifiedUid !== cloud.auth?.currentUser?.uid)) {
         // ARREGLO ARRANQUE (mge-v11): lo que aquí se espera de la nube va
         // con TIEMPO LÍMITE (4 s). La regresión de mge-v10: sessionInfo
         // esperaba la reanudación COMPLETA (bajada + subida + la
@@ -8195,9 +8762,11 @@
     logout: async (args) => {
       const sess = DB.tables.sessions.find((s) => s.token === args.token);
       if (sess) deleteRow("sessions", sess.id);
+      persistDbNow();
       quarantineArmed = true; // v28: la próxima entrada reintenta la cuarentena
       if (cloud.mode === "cloud") {
         cloud.sessionUid = null; cloud.sessionActiva = false;
+        cloud.verifiedUid = null; cloud.activationCause = null;
         for (const u of cloud.unsubs) { try { u(); } catch { /* noop */ } }
         cloud.unsubs = [];
         try { await cloud.auth.signOut(); } catch { /* noop */ }
@@ -8232,10 +8801,10 @@
           }
           await withSignedSlot(async () => {
             try {
-              await cloud.fs.collection("credenciales").doc(info.user.username).set({
+              await withWriteTimeout(cloud.fs.collection("credenciales").doc(info.user.username).set({
                 provHash: null, provSalt: null,
                 mustChange: false, credentialMode: "app", updatedAt: nowMs(),
-              }, { merge: true });
+              }, { merge: true }), 15000);
             } catch { /* sin provisional vigente o sin red: la clave de este equipo ya quedó puesta */ }
             // mge-v27 (sin bucles): el perfil de la nube también queda
             // SIN cambio forzado en el acto. Sin esta escritura, la
@@ -8254,7 +8823,7 @@
               if (info.sess.canjeId && info.sess.canjeKind === "app") {
                 const newId = await canjeIdFor("app", info.user.username, args.newPassword);
                 if (info.sess.canjeId !== newId) {
-                  try { await cloud.fs.collection("canjes").doc(info.sess.canjeId).delete(); } catch { /* noop */ }
+                  try { await withWriteTimeout(cloud.fs.collection("canjes").doc(info.sess.canjeId).delete(), 10000); } catch { /* noop */ }
                 }
               }
             } catch { /* la clave de este equipo ya quedó puesta */ }
@@ -8289,7 +8858,7 @@
         } catch {
           throw new Error("Por seguridad, vuelve a entrar con tu contraseña actual y cambia la contraseña enseguida.");
         }
-        try { await cloud.fs.collection("credenciales").doc(info.user.username).delete(); } catch { /* noop */ }
+        try { await withWriteTimeout(cloud.fs.collection("credenciales").doc(info.user.username).delete(), 10000); } catch { /* noop */ }
         if (info.user.uid) { try { await writeProfile(info.user.uid, { mustChangePassword: false, updatedAt: nowMs() }); } catch { /* noop */ } }
         // mge-v33: la clave nueva rota el canje «app» también en
         // sesión activa (con el correo Auth vigente), para que otro
@@ -8298,7 +8867,7 @@
         try {
           const newId = await createCanje("app", info.user.username, info.user, args.newPassword, cu.email ?? null);
           if (info.sess.canjeId && info.sess.canjeKind === "app" && info.sess.canjeId !== newId) {
-            try { await cloud.fs.collection("canjes").doc(info.sess.canjeId).delete(); } catch { /* noop */ }
+            try { await withWriteTimeout(cloud.fs.collection("canjes").doc(info.sess.canjeId).delete(), 10000); } catch { /* noop */ }
           }
         } catch { /* la clave ya quedó puesta en Auth */ }
         await cacheLocalCredential(info.user, args.newPassword);
@@ -8318,7 +8887,7 @@
           // anteriores al cierre) o en la huella local de este equipo
           // (canjes desde el cierre): se acepta la que coincida. La clave
           // nueva se guarda en este equipo; en la nube ya no se escribe.
-          const snap = await cloud.fs.collection("credenciales").doc(info.user.username).get().catch(() => null);
+          const snap = await withWriteTimeout(cloud.fs.collection("credenciales").doc(info.user.username).get(), 15000).catch(() => null);
           const c = snap?.exists ? snap.data() : null;
           const cloudOk = c?.hash && c?.salt ? (await hashPassword(args.currentPassword, c.salt)) === c.hash : false;
           const localOk = info.user.passwordHash && info.user.salt
@@ -8329,7 +8898,7 @@
           let canjeOk = false;
           const oldCanjeId = await canjeIdFor("app", info.user.username, args.currentPassword);
           try {
-            const cs = await cloud.fs.collection("canjes").doc(oldCanjeId).get();
+            const cs = await withWriteTimeout(cloud.fs.collection("canjes").doc(oldCanjeId).get(), 15000);
             canjeOk = cs.exists && cs.data().username === info.user.username;
           } catch { /* sin red: mandan las vías locales */ }
           if (!cloudOk && !localOk && !canjeOk) throw new Error("Tu contraseña actual no es correcta.");
@@ -8345,7 +8914,7 @@
           // de una anónima estacionada).
           await withSignedSlot(async () => {
             try {
-              if (canjeOk) { try { await cloud.fs.collection("canjes").doc(oldCanjeId).delete(); } catch { /* noop */ } }
+              if (canjeOk) { try { await withWriteTimeout(cloud.fs.collection("canjes").doc(oldCanjeId).delete(), 10000); } catch { /* noop */ } }
               await createCanje("app", info.user.username, info.user, args.newPassword,
                 await refoundEmailFor(info.user.username, args.newPassword));
             } catch { /* la clave de este equipo ya quedó puesta */ }
@@ -8388,7 +8957,7 @@
           const newId = await createCanje("app", info.user.username, info.user, args.newPassword,
             (cloud.auth.currentUser ?? cu).email ?? null);
           if (oldId !== newId) {
-            try { await cloud.fs.collection("canjes").doc(oldId).delete(); } catch { /* noop */ }
+            try { await withWriteTimeout(cloud.fs.collection("canjes").doc(oldId).delete(), 10000); } catch { /* noop */ }
           }
         } catch { /* la clave ya quedó puesta en Auth */ }
         await cacheLocalCredential(info.user, args.newPassword);
@@ -8766,22 +9335,24 @@
       if (!cloudConfigured() || !cloud.fs) {
         throw new Error("Este equipo no tiene la nube configurada: no hay copia en la nube que adoptar.");
       }
-      if (cloud.mode !== "cloud" || !cloud.sessionActiva) {
+      const verifiedNow = () => cloud.sessionActiva
+        && cloud.verifiedUid && cloud.verifiedUid === cloud.auth?.currentUser?.uid;
+      if (cloud.mode !== "cloud" || !verifiedNow()) {
         // Una sesión de CANJE o de respaldo local es «sin nube» POR
-        // DISEÑO: su causa se dice primero (con la divergencia de
-        // contraseña si el diagnóstico la marcó), sin pasar por la
-        // reanudación, que es para sesiones con identidad de Firebase.
+        // DISEÑO: su causa se dice primero, sin pasar por la
+        // reanudación. mge-v34: sin anotar [sesion-sin-nube] en cada
+        // pulsación ni voltear el estado — la misma causa, siempre.
         if (info.sess.cloudless) {
-          const why = DB.authDiag?.diverged
-            ? "tu sesión es SOLO LOCAL y la contraseña de la nube de tu cuenta es OTRA. La salida principal: sal y entra con la contraseña de tu nube (la del equipo que sí sincroniza) y este equipo se une solo — o, si no la recuerdas, canjea un código de recuperación del papel desde la pantalla de acceso y pon una contraseña nueva: ese cambio vuelve a unir este equipo con la nube"
-            : "tu sesión es SOLO LOCAL (entraste con provisional o con la clave de la app, sin la contraseña de la nube): la sincronización está apagada en este equipo hasta que entres con tu contraseña de la nube";
-          noteSyncDiag({ via: "restablecer", collection: "usuarios", docId: info.user.uid ?? "", code: DB.authDiag?.code ?? "sesion-sin-nube", message: why });
-          throw new Error(`No se pudo restablecer: ${why}. Tus datos locales NO se tocaron.`);
+          const why = cloud.activationCause?.message ?? DB.bridgeDiag?.message
+            ?? (DB.authDiag?.diverged
+              ? "tu sesión es SOLO LOCAL y la contraseña de la nube de tu cuenta es OTRA"
+              : "tu sesión es SOLO LOCAL (entraste con provisional o con la clave de la app, sin la contraseña de la nube): la sincronización está apagada en este equipo");
+          throw new Error(`No se pudo restablecer: ${why}. Sigue el procedimiento de reconexión del Diagnóstico (un solo equipo). Tus datos locales NO se tocaron.`);
         }
         const resumed = info.user.uid ? await resumeCloudSession(info.user, info.role) : false;
-        if (!resumed || !cloud.sessionActiva) {
+        if (!resumed || !verifiedNow()) {
           const r = cloud.lastResume;
-          const reasonText = {
+          const reasonText = cloud.activationCause?.message ?? {
             "sesion-anonima-ocupando-auth": "una sesión ANÓNIMA de Firebase ocupaba el hueco de autenticación y ya se cerró: cierra sesión y vuelve a entrar con tu cuenta para restablecer",
             "sin-usuario-en-firebase-auth": "este equipo no tiene sesión de Firebase Auth (la guardada venció o se cerró): cierra sesión y vuelve a entrar con tu cuenta",
             "firebase-auth-es-de-otra-cuenta": "la sesión de Firebase Auth de este equipo es de OTRA cuenta: cierra sesión y entra con la tuya",
@@ -8790,23 +9361,31 @@
             "error-al-leer-la-ficha": "no se pudo leer tu ficha en la nube",
             "sin-sesion-local-de-nube": "tu sesión de este equipo es SOLO LOCAL (entraste con provisional o con la clave de la app, sin la contraseña de la nube): la sincronización está apagada en este equipo hasta que entres con tu contraseña de la nube",
           }[r?.reason ?? ""] ?? "no se pudo reanudar la sesión de nube";
-          noteSyncDiag({ via: "restablecer", collection: "usuarios", docId: info.user.uid ?? "", code: r?.code ?? r?.reason ?? "sin-reanudar", message: reasonText });
           throw new Error(`No se pudo restablecer: ${reasonText}. Tus datos locales NO se tocaron.`);
         }
       }
       // Bajada de PRUEBA (sin vaciar nada): si las colecciones
       // centrales no bajan limpias, no se descarta nada.
       const teacherRec0 = teacherRecordForUser(info.user.id);
-      const probe = await pullAll(info.role, teacherRec0, true);
-      // mge-v32: una bajada DIFERIDA (la identidad de Auth aún no
-      // estaba lista) no es una bajada limpia: jamás se vacía el
-      // equipo fiándose de una foto que no llegó.
+      let probe = await pullAll(info.role, teacherRec0, true);
+      // mge-v32/v34: una bajada DIFERIDA (la identidad aún se
+      // establece) no es una bajada limpia ni una acusación: se
+      // re-verifica una vez y, si sigue diferida, el error es neutro
+      // y el estado no se voltea.
+      if (probe?.deferred) {
+        await resumeCloudSession(info.user, info.role);
+        probe = await pullAll(info.role, teacherRec0, true);
+      }
       if (probe?.deferred) {
         throw new Error("No se pudo restablecer: la sesión de nube de este equipo aún no está lista (la identidad de Firebase sigue estableciéndose). Tus datos locales NO se tocaron; espera unos segundos e inténtalo de nuevo.");
       }
       const coreBad = (probe?.errors ?? []).filter((e) => ["estudiantes", "usuarios", "maestras", "ajustes"].includes(e.collection));
       if (coreBad.length > 0) {
         const f0 = coreBad[0];
+        // Si la nube rechaza la bajada, la identidad ya no tiene
+        // derechos: se marca NO activa con su causa (una sola línea),
+        // en vez de seguir diciendo activa y fallar en bucle.
+        if (f0.code === "permission-denied") await activateCloudSession(info.user, info.role);
         throw new Error(`No se pudo restablecer: la bajada de prueba falló en «${f0.collection}»: ${errText({ code: f0.code, message: f0.message })}. Tus datos locales NO se tocaron; inténtalo de nuevo con conexión.`);
       }
       const KEEP = new Set(["users", "sessions", "recoveryCodes", "failedLogins", "settings"]);
@@ -8858,10 +9437,12 @@
       if (cloud.mode === "cloud" && await evictParkedAnonymous()) {
         cloud.lastResume = { ok: false, reason: "sesion-anonima-ocupando-auth", code: null, at: nowMs() };
       }
-      if (cloud.mode === "cloud" && !cloud.sessionActiva && info.user.uid) {
+      if (cloud.mode === "cloud" && info.user.uid
+        && (!cloud.sessionActiva || cloud.verifiedUid !== cloud.auth?.currentUser?.uid)) {
         await resumeCloudSession(info.user, info.role);
       }
-      if (cloud.mode === "cloud" && cloud.sessionActiva) {
+      if (cloud.mode === "cloud" && cloud.sessionActiva
+        && cloud.verifiedUid === cloud.auth?.currentUser?.uid) {
         const teacherRec = teacherRecordForUser(info.user.id);
         await pullAll(info.role, teacherRec);
         await pushDirty();
@@ -8881,7 +9462,7 @@
         throw new Error("Solo la administradora puede restablecer su acceso a la nube.");
       }
       if (cloud.mode !== "cloud") throw new Error("Este equipo no está en modo nube.");
-      if (cloud.sessionActiva) {
+      if (cloud.sessionActiva && cloud.verifiedUid === cloud.auth?.currentUser?.uid) {
         return { ok: true, pending: dirty.size, message: "Tu sesión de nube ya está activa en este equipo." };
       }
       const user = info.user;
@@ -8896,7 +9477,7 @@
       }
       if (!okCurrent) {
         try {
-          const cs = await cloud.fs.collection("canjes").doc(await canjeIdFor("app", user.username, args.currentPassword)).get();
+          const cs = await withWriteTimeout(cloud.fs.collection("canjes").doc(await canjeIdFor("app", user.username, args.currentPassword)).get(), 15000);
           okCurrent = cs.exists && cs.data().username === user.username;
         } catch { /* sin red: manda la huella local */ }
       }
@@ -8905,7 +9486,7 @@
       if (!r.ok) throw new Error(r.message);
       // La clave anterior deja de servir también como canje.
       if (args.currentPassword !== args.newPassword) {
-        try { await cloud.fs.collection("canjes").doc(await canjeIdFor("app", user.username, args.currentPassword)).delete(); } catch { /* noop */ }
+        try { await withWriteTimeout(cloud.fs.collection("canjes").doc(await canjeIdFor("app", user.username, args.currentPassword)).delete(), 10000); } catch { /* noop */ }
       }
       const sessRow = DB.tables.sessions.find((s) => s.token === args.token);
       if (sessRow) { sessRow.cloudless = 0; delete sessRow.canjeId; delete sessRow.canjeKind; }
