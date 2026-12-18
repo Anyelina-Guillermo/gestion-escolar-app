@@ -54,12 +54,12 @@
   window.__MGE_STANDALONE__ = true;
 
   // ------------------------------------------------------------------ utilidades
-  // mge-v37 (sobre v36/P7): versión de la app, visible en Diagnóstico y en la
+  // mge-v38 (sobre v36/P7): versión de la app, visible en Diagnóstico y en la
   // pantalla de acceso/recuperación. El procedimiento de recuperación
   // se bloquea si la nube exige una versión mínima mayor (ver
   // assertAppVersionForRecovery): ejecutar el rescate con una
   // versión vieja en caché quemaba códigos y contaminaba el estado.
-  const APP_VERSION = "mge-v37";
+  const APP_VERSION = "mge-v38";
   const appVersionNum = (v) => {
     const m = /v(\d+)/.exec(String(v ?? ""));
     return m ? Number(m[1]) : 0;
